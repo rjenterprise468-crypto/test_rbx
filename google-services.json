@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "497409463399",
+    "project_id": "roblox01",
+    "storage_bucket": "roblox01.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:497409463399:android:2bc82ad78f0a8bed26b0c2",
+        "android_client_info": {
+          "package_name": "com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAbqPkW_aQpNHTaZiqdrWC4_f3eaPHkETI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

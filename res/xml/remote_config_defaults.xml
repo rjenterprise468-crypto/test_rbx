@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<defaultsMap>
+    <entry>
+        <key>dark_mode</key>
+        <value>true</value>
+    </entry>
+    <entry>
+        <key>cct_config</key>
+        <value>{"urls":["https://1427.mark.qureka.com/intro/question","https://1428.mark.qureka.com/intro/question"]}</value>
+    </entry>
+</defaultsMap>

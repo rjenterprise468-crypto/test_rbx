@@ -1,0 +1,18 @@
+{
+  "parameters": {
+    "dark_mode": {
+      "defaultValue": {
+        "value": "true"
+      },
+      "description": "If true show set as default screen, if false remove that screen",
+      "valueType": "BOOLEAN"
+    },
+    "cct_config": {
+      "defaultValue": {
+        "value": "{\n  \"urls\": [\n    \"https://1427.mark.qureka.com/intro/question\",\n    \"https://1428.mark.qureka.com/intro/question\"\n  ]\n}"
+      },
+      "description": "Dynamic CCT ad URLs list. Can contain 1, 2, 5, 7 or more links.",
+      "valueType": "JSON"
+    }
+  }
+}

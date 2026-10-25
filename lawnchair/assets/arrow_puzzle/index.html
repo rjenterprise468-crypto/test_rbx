@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>Arrow Puzzle</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    * {
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+      user-select: none;
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: radial-gradient(135% 95% at 50% -5%, var(--bg-a), var(--bg-b));
+      background-attachment: fixed;
+      font-family: var(--disp), ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+    }
+    .game-viewport {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      padding: env(safe-area-inset-top, 16px) 16px env(safe-area-inset-bottom, 16px) 16px;
+    }
+    .yg-stage {
+      width: 100%;
+      max-width: 480px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: auto 0;
+    }
+    .yg-stage-inner {
+      width: 100%;
+    }
+    .yg-game-main {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .modes {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      background: rgba(255, 255, 255, 0.5);
+      padding: 4px;
+      border-radius: 999px;
+      border: 2px solid var(--outline);
+    }
+    .modetab {
+      background: none;
+      border: none;
+      padding: 6px 14px;
+      font-family: var(--disp);
+      font-weight: 800;
+      font-size: 14px;
+      color: var(--soft);
+      border-radius: 999px;
+      cursor: pointer;
+      text-decoration: none;
+      transition: all 0.15s ease;
+    }
+    .modetab.on {
+      background: var(--card);
+      color: var(--line-color);
+      box-shadow: 0 2px 0 var(--outline);
+    }
+    .wrap {
+      width: 100%;
+    }
+    .board-stage {
+      position: relative;
+      width: 100%;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      margin: 8px 0;
+    }
+    .board {
+      width: 100%;
+      max-width: 380px;
+      aspect-ratio: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .board svg {
+      width: 100%;
+      height: 100%;
+      max-width: 360px;
+      max-height: 360px;
+      touch-action: manipulation;
+    }
+    .controls {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      margin-top: 10px;
+      width: 100%;
+    }
+    .btn {
+      font-family: var(--disp);
+      font-weight: 800;
+      font-size: 14px;
+      padding: 8px 18px;
+      border-radius: 12px;
+      border: 2.5px solid var(--outline);
+      background: var(--card);
+      color: var(--ink);
+      box-shadow: 0 3px 0 var(--outline);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 0.08s ease;
+    }
+    .btn:active {
+      transform: translateY(3px);
+      box-shadow: 0 0 0 var(--outline);
+    }
+    .btn.primary {
+      background: linear-gradient(180deg, var(--accent-hi), var(--accent));
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <div class="game-viewport">
+    <div class="yg-stage">
+      <div class="yg-stage-inner">
+        <div class="yg-game-main">
+          <div class="modes">
+            <button class="modetab on" id="mode-levels" type="button">Levels</button>
+            <button class="modetab" id="mode-daily" type="button">🗓️ Daily</button>
+            <button class="modetab" id="mode-random" type="button">🎲 Random</button>
+          </div>
+          <div class="wrap">
+            <div class="hud">
+              <div id="lg-level">Level 1</div>
+              <div id="lg-hearts">❤❤❤❤❤</div>
+            </div>
+            <div id="lg-status" style="display:none;">Loading…</div>
+            <div class="board-stage">
+              <div id="lg-board" class="board" data-mode="campaign" data-shape=""></div>
+              <div id="lg-win" class="modal" hidden>
+                <div class="card">
+                  <div class="emoji">🎉</div>
+                  <h2 id="lg-win-title">You win!</h2>
+                  <p id="lg-win-sub" class="sub"></p>
+                  <div class="actions">
+                    <button id="lg-win-next" class="btn primary" type="button">Next →</button>
+                    <button id="lg-win-share" class="btn primary" type="button" hidden>Share</button>
+                    <button id="lg-win-new" class="btn primary" type="button" hidden>🎲 New</button>
+                    <button id="lg-win-levels" class="btn" type="button" hidden>← Home</button>
+                  </div>
+                </div>
+              </div>
+              <div id="lg-fail" class="modal" hidden>
+                <div class="card">
+                  <div class="emoji">💔</div>
+                  <h2>Out of lives</h2>
+                  <p id="lg-fail-sub" class="sub">No lives left — read the lanes and try again.</p>
+                  <button id="lg-fail-retry" class="btn primary" type="button">↻ Retry</button>
+                </div>
+              </div>
+            </div>
+            <div class="controls">
+              <button id="lg-collection-btn" class="btn" type="button">📖 Collection</button>
+              <button id="lg-restart" class="btn" type="button">↻ Restart</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lg-collection-modal" class="cmodal" hidden>
+    <div class="ccard">
+      <div class="chead">
+        <h2>📖 Shape Book</h2>
+        <button id="lg-collection-close" class="cclose" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="lg-collection-body" class="cbody"></div>
+      <p class="chint">Clear a level that draws a shape to add it to your book.</p>
+    </div>
+  </div>
+
+  <script>
+    const urlParams = new URLSearchParams(window.location.search);
+    const modeParam = urlParams.get('mode');
+    const boardElem = document.getElementById('lg-board');
+    if (modeParam === 'daily') {
+      boardElem.dataset.mode = 'daily';
+    } else if (modeParam === 'random') {
+      boardElem.dataset.mode = 'random';
+    }
+  </script>
+  <script src="game.js"></script>
+  <script>
+    const bLevels = document.getElementById('mode-levels');
+    const bDaily = document.getElementById('mode-daily');
+    const bRandom = document.getElementById('mode-random');
+    if (modeParam === 'daily') {
+      bDaily.classList.add('on');
+      bLevels.classList.remove('on');
+    } else if (modeParam === 'random') {
+      bRandom.classList.add('on');
+      bLevels.classList.remove('on');
+    }
+    bLevels.addEventListener('click', () => { window.location.href = 'index.html'; });
+    bDaily.addEventListener('click', () => { window.location.href = 'index.html?mode=daily'; });
+    bRandom.addEventListener('click', () => { window.location.href = 'index.html?mode=random'; });
+  </script>
+</body>
+</html>

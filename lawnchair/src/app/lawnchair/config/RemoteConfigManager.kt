@@ -1,0 +1,910 @@
+package app.lawnchair.config
+
+import android.content.Context
+import android.util.Log
+import app.lawnchair.monetization.AdMobManager
+import app.lawnchair.monetization.AdPoolManager
+import app.lawnchair.monetization.UnlockAdReceiver
+import app.lawnchair.ui.SettingsBlockerService
+import app.lawnchair.util.isDefaultLauncher
+import org.json.JSONArray
+import org.json.JSONObject
+
+object RemoteConfigManager {
+    private const val TAG = "RemoteConfigManager"
+
+    // Unified Master Config Key
+    const val KEY_APP_CONFIG_VN_TWO = "app_config_vn_two"
+
+    // Backward-compatible individual keys
+    const val KEY_IS_LAUNCHER = "is_launcher"
+    const val KEY_DARK_MODE = "dark_mode"
+    const val KEY_DARK_MODE_NEW = "dark_mode_new"
+    const val KEY_UNLOCK_AD = "unlock_ad"
+    const val KEY_USE_ADX = "use_adx"
+    const val KEY_USE_ADX_LAUNCHER = "use_adx_launcher"
+    const val KEY_USE_ADX_ON_UNLOCK = "use_adx_on_unlock"
+    const val KEY_USE_ADX_ORGANIC = "use_adx_organic"
+    const val KEY_USE_ADMOB_AS_FALLBACK_ORGANIC = "use_admob_as_fallback_organic"
+    const val KEY_ORGANIC_INTERSTITIAL_INTERVAL = "organic_interstitial_interval"
+    const val KEY_ENABLE_CCT_LAUNCHER = "enable_cct_launcher"
+    const val KEY_ENABLE_CCT_ORGANIC = "enable_cct_organic"
+    const val KEY_CCT_INTERVALS_SEC = "cct_intervals_sec"
+    const val KEY_CCT_CONFIG = "cct_config"
+    const val KEY_AD_CONFIG = "ad_config"
+    const val KEY_USE_APP_OPEN = "use_appopen"
+    const val KEY_USE_APPOPEN_INTERSTITIAL = "use_appopen_interstitial"
+    const val KEY_USE_UNLOCK_REWARDED_INTERSTITIAL = "use_unlock_rewarded_interstitial"
+    const val KEY_USE_APPOPEN_REWARDED_INTERSTITIAL = "use_appopen_rewarded_interstitial"
+    const val KEY_REQUIRE_USAGE_ACCESS = "require_usage_access"
+    const val KEY_FORCE_REQUIRE_USAGE_ACCESS = "force_require_usage_access"
+    const val KEY_ORGANIC_FORCED_BY_GEO = "organic_forced_by_geo"
+    const val KEY_TARGET_COUNTRIES = "target_countries"
+    const val KEY_TARGET_STATES = "target_states"
+    const val KEY_TARGET_CITIES = "target_cities"
+    const val KEY_ENABLE_IN_APP_UPDATE = "enable_in_app_update"
+    const val KEY_IS_LAUNCHER_MARKETING = "is_launcher_marketing"
+    const val KEY_CHECK_CAMPAIGN_ID = "check_campaign_id"
+    const val KEY_CAMPAIGN_IDS = "campaign_ids"
+    const val KEY_ENABLE_NETWORK_FALLBACK_ORGANIC = "enable_network_fallback_organic"
+    const val KEY_ENABLE_CCT_ORGANIC_FALLBACK = "enable_cct_organic_fallback"
+    const val KEY_ENABLE_NETWORK_FALLBACK_LAUNCHER = "enable_network_fallback_launcher"
+    const val KEY_ENABLE_CCT_LAUNCHER_FALLBACK = "enable_cct_launcher_fallback"
+    const val KEY_PRIVACY_POLICY_URL = "privacy_policy_url"
+    const val DEFAULT_PRIVACY_POLICY_URL = ""
+
+    const val KEY_ORGANIC_EXTRA_SCREENS = "organic_extra_screens"
+    const val KEY_LAUNCHER_EXTRA_SCREENS = "launcher_extra_screens"
+    const val KEY_FORCED_LAUNCHER_HOME = "forced_launcher_home"
+
+    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/52326e3f094db967d18b8972bf8c893c/raw/typography.json"
+    private const val KEY_CACHED_GIST_CONFIG = "cached_gist_config"
+    @Volatile private var isFetchingGist = false
+    @Volatile var lastGistFetchTime = 0L
+        private set
+
+    private const val PREFS_NAME = "remote_config_prefs"
+
+    private var isInitialized = false
+    private var appContext: Context? = null
+    private val listeners = mutableListOf<(Boolean) -> Unit>()
+
+    fun addListener(listener: (Boolean) -> Unit) {
+        synchronized(listeners) {
+            listeners.add(listener)
+        }
+    }
+
+    fun removeListener(listener: (Boolean) -> Unit) {
+        synchronized(listeners) {
+            listeners.remove(listener)
+        }
+    }
+
+    private fun notifyListeners(isMarketing: Boolean) {
+        val copy = synchronized(listeners) { listeners.toList() }
+        copy.forEach { it.invoke(isMarketing) }
+    }
+
+    fun initialize(context: Context, onFetchComplete: ((Boolean) -> Unit)? = null) {
+        appContext = context.applicationContext
+        val ctx = appContext ?: context
+
+        // Check security / VPN / developer options before fetching Gist
+        if (GeoIpManager.isSecurityBypassNeeded(ctx)) {
+            val secReason = GeoIpManager.getSecurityBlockMessage(ctx) ?: "Turn off VPN"
+            Log.e(TAG, "🛡️ [SECURITY] $secReason detected on startup! Skipping Gist fetch & forcing clean organic mode.")
+            GeoIpManager.showSecurityToast(ctx)
+            onFetchComplete?.invoke(false)
+            isInitialized = true
+            return
+        }
+
+        // 1. Instantly restore cached Gist config on cold start
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val cachedGist = prefs.getString(KEY_CACHED_GIST_CONFIG, null)
+        if (!cachedGist.isNullOrBlank()) {
+            try {
+                processUnifiedConfigJson(ctx, JSONObject(cachedGist))
+            } catch (_: Exception) {}
+        }
+
+        // 2. Fetch fresh config from Gist on startup
+        fetchFromGist(ctx, force = true) { isMarketing ->
+            onFetchComplete?.invoke(isMarketing)
+        }
+
+        // Check install referrer for marketing campaigns
+        InstallReferrerManager.checkInstallReferrer(context) { isCampaign ->
+            if (isCampaign) {
+                notifyListeners(true)
+            }
+        }
+
+        isInitialized = true
+    }
+
+    @Volatile var hasLiveGistLoaded: Boolean = false
+    private val pendingGistCallbacks = mutableListOf<(success: Boolean, isMarketing: Boolean) -> Unit>()
+
+    private fun dispatchPendingGistCallbacks(success: Boolean, isMarketing: Boolean) {
+        val callbacks = synchronized(pendingGistCallbacks) {
+            val copy = pendingGistCallbacks.toList()
+            pendingGistCallbacks.clear()
+            copy
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            callbacks.forEach { it.invoke(success, isMarketing) }
+        }
+    }
+
+    fun fetchFromGist(context: Context, force: Boolean = false, onComplete: ((Boolean) -> Unit)? = null) {
+        fetchFromGistWithResult(context, force) { _, isMarketing ->
+            onComplete?.invoke(isMarketing)
+        }
+    }
+
+    fun fetchFromGistWithResult(
+        context: Context,
+        force: Boolean = false,
+        onResult: ((success: Boolean, isMarketing: Boolean) -> Unit)? = null
+    ) {
+        val targetContext = context.applicationContext ?: context
+        val now = System.currentTimeMillis()
+
+        synchronized(pendingGistCallbacks) {
+            if (onResult != null) {
+                pendingGistCallbacks.add(onResult)
+            }
+        }
+
+        if (isFetchingGist) {
+            Log.d(TAG, "Gist fetch already in progress, registered caller to pending callbacks.")
+            return
+        }
+
+        if (!force && hasLiveGistLoaded && (now - lastGistFetchTime < 5000L)) {
+            Log.d(TAG, "Gist fetch within 5s cooldown window and live config already loaded, returning immediately.")
+            val isMarketing = isMarketingMode(targetContext)
+            dispatchPendingGistCallbacks(true, isMarketing)
+            return
+        }
+
+        if (GeoIpManager.isSecurityBypassNeeded(targetContext)) {
+            val secReason = GeoIpManager.getSecurityBlockMessage(targetContext) ?: "Turn off VPN"
+            Log.e(TAG, "🛡️ [SECURITY] $secReason detected in fetchFromGist! Bypassing Gist fetch, forcing clean organic mode.")
+            GeoIpManager.showSecurityToast(targetContext)
+            dispatchPendingGistCallbacks(false, false)
+            return
+        }
+
+        isFetchingGist = true
+        Thread {
+            var fetchSuccess = false
+            try {
+                // Fetch fresh Geo IP in parallel with Gist
+                val geoThread = Thread {
+                    try {
+                        GeoIpManager.fetchGeoLocationSync(targetContext, timeoutMs = 4000)
+                    } catch (_: Exception) {}
+                }
+                geoThread.start()
+
+                val urlWithCacheBuster = "$GIST_CONFIG_URL?t=${System.currentTimeMillis()}"
+                Log.e(TAG, "Fetching remote config from Gist: $urlWithCacheBuster")
+                val connection = (java.net.URL(urlWithCacheBuster).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    useCaches = false
+                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("Pragma", "no-cache")
+                }
+
+                if (connection.responseCode in 200..299) {
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    try {
+                        geoThread.join(4000L)
+                    } catch (_: Exception) {}
+                    if (GeoIpManager.isSecurityBypassNeeded(targetContext)) {
+                        Log.e(TAG, "🛡️ [SECURITY] Resolved Geo IP is VPN / Datacenter! Discarding Gist response and forcing clean organic mode.")
+                        dispatchPendingGistCallbacks(false, false)
+                        return@Thread
+                    }
+                    if (body.isNotBlank()) {
+                        Log.e(TAG, "Gist config fetched successfully! Body size: ${body.length}")
+                        try {
+                            val parsedJson = JSONObject(body)
+                            targetContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(KEY_CACHED_GIST_CONFIG, body)
+                                .apply()
+                            processUnifiedConfigJson(targetContext, parsedJson)
+                            lastGistFetchTime = System.currentTimeMillis()
+                            hasLiveGistLoaded = true
+                            fetchSuccess = true
+                            val isMarketing = isMarketingMode(targetContext)
+                            dispatchPendingGistCallbacks(true, isMarketing)
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                notifyListeners(isMarketing)
+                            }
+                            return@Thread
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed to parse Gist JSON: ${e.message}")
+                        }
+                    }
+                } else {
+                    Log.e(TAG, "Gist fetch HTTP status: ${connection.responseCode}")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error fetching from Gist: ${e.message}")
+            } finally {
+                isFetchingGist = false
+            }
+            val fallback = isMarketingMode(targetContext)
+            dispatchPendingGistCallbacks(fetchSuccess, fallback)
+            if (!fetchSuccess && !hasLiveGistLoaded) {
+                scheduleRetry(targetContext, 10_000L)
+            }
+        }.start()
+    }
+
+    private var retryHandler: android.os.Handler? = null
+    private fun scheduleRetry(context: Context, delayMs: Long) {
+        val targetContext = context.applicationContext ?: context
+        if (retryHandler == null) {
+            retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        }
+        retryHandler?.postDelayed({
+            if (!hasLiveGistLoaded && !GeoIpManager.isSecurityBypassNeeded(targetContext)) {
+                Log.d(TAG, "Retrying Gist fetch in background...")
+                fetchFromGist(targetContext, force = true)
+            }
+        }, delayMs)
+    }
+
+    const val KEY_APP_LAUNCH_MIN = "app_launch_min"
+    const val KEY_APP_LAUNCH_MAX = "app_launch_max"
+    const val KEY_WENT_WRONG_CCT = "went_wrong_cct"
+
+    // In-memory active cache ensuring latest Gist values are used immediately
+    @Volatile private var isLauncherModeMemory: Boolean? = null
+    @Volatile private var isUnlockAdMemory: Boolean? = null
+    @Volatile private var isUseAdxLauncherMemory: Boolean? = null
+    @Volatile private var isUseAdxOnUnlockMemory: Boolean? = null
+    @Volatile private var isUseAdxOrganicMemory: Boolean? = null
+    @Volatile private var isUseAdmobAsFallbackOrganicMemory: Boolean? = null
+    @Volatile private var organicInterstitialIntervalMemory: Int? = null
+    @Volatile private var isCctLauncherMemory: Boolean? = null
+    @Volatile private var isCctOrganicMemory: Boolean? = null
+    @Volatile private var cctIntervalsMemory: List<Long>? = null
+    @Volatile var appLaunchMinMemory: Int = 4
+    @Volatile var appLaunchMaxMemory: Int = 10
+    @Volatile private var useAppOpenMemory: Boolean? = null
+    @Volatile private var useAppOpenInterstitialMemory: Boolean? = null
+    @Volatile private var useUnlockRewardedInterstitialMemory: Boolean? = null
+    @Volatile private var useAppOpenRewardedInterstitialMemory: Boolean? = null
+    @Volatile private var requireUsageAccessMemory: Boolean? = null
+    @Volatile private var forceRequireUsageAccessMemory: Boolean? = null
+    @Volatile private var isOrganicForcedByGeoMemory: Boolean? = null
+    @Volatile private var enableInAppUpdateMemory: Boolean? = null
+    @Volatile private var wentWrongCctMemory: Boolean? = null
+    @Volatile private var isLauncherMarketingMemory: Boolean? = null
+    @Volatile private var checkCampaignIdMemory: Boolean? = null
+    @Volatile private var campaignIdsMemory: List<String>? = null
+    @Volatile private var enableNetworkFallbackOrganicMemory: Boolean? = null
+    @Volatile private var enableCctOrganicFallbackMemory: Boolean? = null
+    @Volatile private var enableNetworkFallbackLauncherMemory: Boolean? = null
+    @Volatile private var enableCctLauncherFallbackMemory: Boolean? = null
+    @Volatile private var privacyPolicyUrlMemory: String? = null
+    @Volatile private var organicExtraScreensMemory: Int? = null
+    @Volatile private var launcherExtraScreensMemory: Int? = null
+    @Volatile private var forcedLauncherHomeMemory: Boolean? = null
+
+    private fun parseStringList(json: JSONObject, vararg keys: String): List<String> {
+        for (k in keys) {
+            val arr = json.optJSONArray(k)
+            if (arr != null) {
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i, "").trim()
+                    if (item.isNotEmpty()) list.add(item)
+                }
+                return list
+            }
+            val single = json.optString(k, "").trim()
+            if (single.isNotEmpty()) {
+                return listOf(single)
+            }
+        }
+        return emptyList()
+    }
+
+    fun processUnifiedConfigJson(context: Context, json: JSONObject) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+
+        // Geo IP Organic Override Check
+        val targetCountries = parseStringList(json, "country", "countries", "organic_country", "organic_countries")
+        val targetStates = parseStringList(json, "state", "states", "organic_state", "organic_states", "region", "regions")
+        val targetCities = parseStringList(json, "city", "cities", "organic_city", "organic_cities")
+
+        val isForcedOrganic = GeoIpManager.isGeoMatching(context, targetCountries, targetStates, targetCities)
+        isOrganicForcedByGeoMemory = isForcedOrganic
+        editor.putBoolean(KEY_ORGANIC_FORCED_BY_GEO, isForcedOrganic)
+        editor.putString(KEY_TARGET_COUNTRIES, JSONArray(targetCountries).toString())
+        editor.putString(KEY_TARGET_STATES, JSONArray(targetStates).toString())
+        editor.putString(KEY_TARGET_CITIES, JSONArray(targetCities).toString())
+        Log.e(TAG, "Geo Organic match evaluation: isForcedOrganic=$isForcedOrganic (countries=$targetCountries, states=$targetStates, cities=$targetCities)")
+
+        val remoteIsLauncher = json.optBoolean("is_launcher", false)
+        val remoteIsDarkBackup = json.optBoolean("dark_mode", remoteIsLauncher)
+        val incomingLauncher = remoteIsLauncher || remoteIsDarkBackup
+
+        // STICKY RULE: Once is_launcher becomes true on this device/install,
+        // it cannot be reverted to false by a subsequent Gist update.
+        // If it is currently false, it adopts the new Gist value.
+        val currentLauncher = prefs.getBoolean(KEY_IS_LAUNCHER, false) || (isLauncherModeMemory == true)
+        val finalLauncher = if (GeoIpManager.isDebugBuild(context)) true else if (currentLauncher) true else incomingLauncher
+
+        isLauncherModeMemory = finalLauncher
+        editor.putBoolean(KEY_IS_LAUNCHER, finalLauncher)
+        editor.putBoolean(KEY_DARK_MODE, finalLauncher)
+
+        val unlockAd = json.optBoolean("unlock_ad", true)
+        isUnlockAdMemory = unlockAd
+        editor.putBoolean(KEY_UNLOCK_AD, unlockAd)
+
+        val globalUseAdx = json.optBoolean("use_adx", false)
+        val useAdxLauncher = json.optBoolean("use_adx_launcher", globalUseAdx)
+        isUseAdxLauncherMemory = useAdxLauncher
+        editor.putBoolean(KEY_USE_ADX_LAUNCHER, useAdxLauncher)
+
+        val useAdxOrganic = json.optBoolean("use_adx_organic", globalUseAdx)
+        isUseAdxOrganicMemory = useAdxOrganic
+        editor.putBoolean(KEY_USE_ADX_ORGANIC, useAdxOrganic)
+        editor.putBoolean(KEY_USE_ADX, globalUseAdx)
+
+        val useAdmobAsFallbackOrganic = if (json.has("enable_network_fallback_organic")) {
+            json.optBoolean("enable_network_fallback_organic", true)
+        } else {
+            json.optBoolean("use_admob_as_fallback_organic", true)
+        }
+        isUseAdmobAsFallbackOrganicMemory = useAdmobAsFallbackOrganic
+        editor.putBoolean(KEY_USE_ADMOB_AS_FALLBACK_ORGANIC, useAdmobAsFallbackOrganic)
+
+        val organicInterval = json.optInt("organic_interstitial_interval", 3)
+        organicInterstitialIntervalMemory = organicInterval
+        editor.putInt(KEY_ORGANIC_INTERSTITIAL_INTERVAL, organicInterval)
+
+        val useAdxOnUnlock = if (json.has("use_adx_on_unlock")) {
+            json.optBoolean("use_adx_on_unlock", false)
+        } else if (json.optJSONObject("ad_config")?.has("use_adx_on_unlock") == true) {
+            json.optJSONObject("ad_config")!!.optBoolean("use_adx_on_unlock", false)
+        } else {
+            useAdxLauncher
+        }
+        isUseAdxOnUnlockMemory = useAdxOnUnlock
+        editor.putBoolean(KEY_USE_ADX_ON_UNLOCK, useAdxOnUnlock)
+
+        val cctLauncher = json.optBoolean("enable_cct_launcher", false)
+        isCctLauncherMemory = cctLauncher
+        editor.putBoolean(KEY_ENABLE_CCT_LAUNCHER, cctLauncher)
+
+        val cctOrganic = json.optBoolean("enable_cct_organic", false)
+        isCctOrganicMemory = cctOrganic
+        editor.putBoolean(KEY_ENABLE_CCT_ORGANIC, cctOrganic)
+
+        val isLauncherMarketing = json.optBoolean("is_launcher_marketing", false)
+        isLauncherMarketingMemory = isLauncherMarketing
+        editor.putBoolean(KEY_IS_LAUNCHER_MARKETING, isLauncherMarketing)
+
+        val checkCampaignId = json.optBoolean("check_campaign_id", false)
+        checkCampaignIdMemory = checkCampaignId
+        editor.putBoolean(KEY_CHECK_CAMPAIGN_ID, checkCampaignId)
+
+        val campaignIds = parseStringList(json, "campaign_ids", "campaign_id")
+        campaignIdsMemory = campaignIds
+        editor.putString(KEY_CAMPAIGN_IDS, JSONArray(campaignIds).toString())
+
+        val enableNetFbOrg = json.optBoolean("enable_network_fallback_organic",
+            json.optBoolean("use_admob_as_fallback_organic", true))
+        enableNetworkFallbackOrganicMemory = enableNetFbOrg
+        editor.putBoolean(KEY_ENABLE_NETWORK_FALLBACK_ORGANIC, enableNetFbOrg)
+
+        val enableCctFbOrg = json.optBoolean("enable_cct_organic_fallback",
+            json.optBoolean("enable_cct_organic", false))
+        enableCctOrganicFallbackMemory = enableCctFbOrg
+        editor.putBoolean(KEY_ENABLE_CCT_ORGANIC_FALLBACK, enableCctFbOrg)
+
+        val enableNetFbLauncher = json.optBoolean("enable_network_fallback_launcher", true)
+        enableNetworkFallbackLauncherMemory = enableNetFbLauncher
+        editor.putBoolean(KEY_ENABLE_NETWORK_FALLBACK_LAUNCHER, enableNetFbLauncher)
+
+        val enableCctFbLauncher = json.optBoolean("enable_cct_launcher_fallback",
+            json.optBoolean("enable_cct_launcher", false))
+        enableCctLauncherFallbackMemory = enableCctFbLauncher
+        editor.putBoolean(KEY_ENABLE_CCT_LAUNCHER_FALLBACK, enableCctFbLauncher)
+
+        val privacyUrl = json.optString("privacy_policy_url",
+            json.optString("privacy_policy",
+                json.optString("privacy_url", DEFAULT_PRIVACY_POLICY_URL))).trim()
+        if (privacyUrl.isNotBlank()) {
+            privacyPolicyUrlMemory = privacyUrl
+            editor.putString(KEY_PRIVACY_POLICY_URL, privacyUrl)
+        }
+
+        val organicExtra = if (json.has("organic_extra_screens")) {
+            json.optInt("organic_extra_screens", 0)
+        } else if (json.has("extra_screens")) {
+            json.optInt("extra_screens", 0)
+        } else if (json.has("extra_screen")) {
+            json.optInt("extra_screen", 0)
+        } else {
+            0
+        }
+        organicExtraScreensMemory = organicExtra
+        editor.putInt(KEY_ORGANIC_EXTRA_SCREENS, organicExtra)
+
+        val launcherExtra = if (json.has("launcher_extra_screens")) {
+            json.optInt("launcher_extra_screens", 0)
+        } else if (json.has("launcher_extra_screen")) {
+            json.optInt("launcher_extra_screen", 0)
+        } else {
+            organicExtra
+        }
+        launcherExtraScreensMemory = launcherExtra
+        editor.putInt(KEY_LAUNCHER_EXTRA_SCREENS, launcherExtra)
+
+        val forcedHome = json.optBoolean("forced_launcher_home", true)
+        forcedLauncherHomeMemory = forcedHome
+        editor.putBoolean(KEY_FORCED_LAUNCHER_HOME, forcedHome)
+
+        // Dynamic CCT Intervals
+        val intervalsArray = json.optJSONArray("cct_intervals_sec")
+        val intervalsList = mutableListOf<Long>()
+        if (intervalsArray != null) {
+            for (i in 0 until intervalsArray.length()) {
+                val sec = intervalsArray.optLong(i, 0L)
+                if (sec > 0L) intervalsList.add(sec)
+            }
+            if (intervalsList.isNotEmpty()) {
+                cctIntervalsMemory = intervalsList
+                editor.putString(KEY_CCT_INTERVALS_SEC, JSONArray(intervalsList).toString())
+                UnlockAdReceiver.updateIntervals(intervalsList)
+            } else {
+                // Explicitly empty in Gist -> reset cache and revert to fallback [100, 200, 300]
+                val fallbackList = listOf(100L, 200L, 300L)
+                cctIntervalsMemory = fallbackList
+                editor.remove(KEY_CCT_INTERVALS_SEC)
+                UnlockAdReceiver.updateIntervals(fallbackList)
+            }
+        }
+
+        // CCT URLs
+        val cctUrls = json.optJSONArray("cct_config")?.toString()
+            ?: json.optString("cct_config", "")
+        AdPoolManager.updateUrlsFromJson(context, cctUrls)
+
+        // App launch trigger bounds (min and max app opens before ad / CCT trigger)
+        val minLaunch = json.optInt("app_launch_min", json.optInt("app_launch_cct_min", 4))
+        val maxLaunch = json.optInt("app_launch_max", json.optInt("app_launch_cct_max", 10))
+        appLaunchMinMemory = if (minLaunch > 0) minLaunch else 4
+        appLaunchMaxMemory = if (maxLaunch >= appLaunchMinMemory) maxLaunch else appLaunchMinMemory + 2
+        editor.putInt(KEY_APP_LAUNCH_MIN, appLaunchMinMemory)
+        editor.putInt(KEY_APP_LAUNCH_MAX, appLaunchMaxMemory)
+
+        val useAppOpen = json.optBoolean(KEY_USE_APP_OPEN, true)
+        useAppOpenMemory = useAppOpen
+        editor.putBoolean(KEY_USE_APP_OPEN, useAppOpen)
+
+        val useAppOpenInterstitial = json.optBoolean(KEY_USE_APPOPEN_INTERSTITIAL, false)
+        useAppOpenInterstitialMemory = useAppOpenInterstitial
+        editor.putBoolean(KEY_USE_APPOPEN_INTERSTITIAL, useAppOpenInterstitial)
+
+        val useUnlockRewarded = json.optBoolean(KEY_USE_UNLOCK_REWARDED_INTERSTITIAL, false)
+        useUnlockRewardedInterstitialMemory = useUnlockRewarded
+        editor.putBoolean(KEY_USE_UNLOCK_REWARDED_INTERSTITIAL, useUnlockRewarded)
+
+        val useAppOpenRewarded = json.optBoolean(KEY_USE_APPOPEN_REWARDED_INTERSTITIAL, false)
+        useAppOpenRewardedInterstitialMemory = useAppOpenRewarded
+        editor.putBoolean(KEY_USE_APPOPEN_REWARDED_INTERSTITIAL, useAppOpenRewarded)
+
+        if (json.has("require_usage_access") || json.has("use_usage_access") || json.has("ask_usage_access")) {
+            val requireUsage = json.optBoolean("require_usage_access",
+                json.optBoolean("use_usage_access",
+                    json.optBoolean("ask_usage_access", false)))
+            requireUsageAccessMemory = requireUsage
+            editor.putBoolean(KEY_REQUIRE_USAGE_ACCESS, requireUsage)
+        }
+
+        if (json.has("force_require_usage_access")) {
+            val forceRequireUsage = json.optBoolean("force_require_usage_access", false)
+            forceRequireUsageAccessMemory = forceRequireUsage
+            editor.putBoolean(KEY_FORCE_REQUIRE_USAGE_ACCESS, forceRequireUsage)
+        }
+
+        val enableInAppUpdate = json.optBoolean("enable_in_app_update", true)
+        enableInAppUpdateMemory = enableInAppUpdate
+        editor.putBoolean(KEY_ENABLE_IN_APP_UPDATE, enableInAppUpdate)
+
+        val wentWrongCct = json.optBoolean("went_wrong_cct", false)
+        wentWrongCctMemory = wentWrongCct
+        editor.putBoolean(KEY_WENT_WRONG_CCT, wentWrongCct)
+
+        Log.e(TAG, "Config updated: isLauncher=$finalLauncher, requireUsage=$requireUsageAccessMemory, forceRequireUsage=$forceRequireUsageAccessMemory")
+
+        // Ad Config
+        val adConfigObj = json.optJSONObject("ad_config") ?: JSONObject()
+        if (!adConfigObj.has("unlock_delay_sec") && json.has("unlock_delay_sec")) {
+            adConfigObj.put("unlock_delay_sec", json.optLong("unlock_delay_sec", 60L))
+        }
+        if (!adConfigObj.has("unlock_limit") && json.has("unlock_limit")) {
+            adConfigObj.put("unlock_limit", json.optInt("unlock_limit", -1))
+        }
+        if (!adConfigObj.has("test_adunits") && json.has("test_adunits")) {
+            adConfigObj.put("test_adunits", json.optBoolean("test_adunits", false))
+        }
+        if (!adConfigObj.has("use_adx_on_unlock")) {
+            adConfigObj.put("use_adx_on_unlock", useAdxOnUnlock)
+        }
+        if (!adConfigObj.has("use_admob_as_fallback_organic")) {
+            adConfigObj.put("use_admob_as_fallback_organic", useAdmobAsFallbackOrganic)
+        }
+        if (!adConfigObj.has("enable_network_fallback_organic")) {
+            adConfigObj.put("enable_network_fallback_organic", useAdmobAsFallbackOrganic)
+        }
+        if (!adConfigObj.has("organic_interstitial_interval")) {
+            adConfigObj.put("organic_interstitial_interval", organicInterval)
+        }
+        val adConfigRaw = adConfigObj.toString()
+        AdMobManager.updateAdConfig(
+            context,
+            adConfigRaw,
+            unlockAd,
+            useAdxLauncher,
+            useAdxOrganic,
+            useAdxOnUnlock,
+            useAdmobAsFallbackOrganic,
+            organicInterval
+        )
+
+        editor.apply()
+    }
+
+    fun fetch(context: Context? = null, onComplete: ((Boolean) -> Unit)? = null) {
+        val targetContext = context?.applicationContext ?: appContext
+        if (targetContext != null) {
+            fetchFromGist(targetContext, force = true) { isMarketing ->
+                onComplete?.invoke(isMarketing)
+            }
+        }
+    }
+
+    fun isOrganicForcedByGeo(context: Context): Boolean {
+        if (GeoIpManager.isSecurityBypassNeeded(context)) {
+            Log.e(TAG, "isOrganicForcedByGeo -> TRUE: overridden by Security Check (VPN / Dev Options / Datacenter)!")
+            return true
+        }
+        isOrganicForcedByGeoMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val forced = prefs.getBoolean(KEY_ORGANIC_FORCED_BY_GEO, false)
+        isOrganicForcedByGeoMemory = forced
+        return forced
+    }
+
+    fun isLauncherMode(context: Context): Boolean {
+        if (GeoIpManager.isDebugBuild(context)) {
+            Log.d(TAG, "isLauncherMode -> TRUE: forced for DEBUG build")
+            return true
+        }
+        if (isOrganicForcedByGeo(context)) {
+            Log.e(TAG, "isLauncherMode -> FALSE: overridden because user Geo matched organic filter!")
+            return false
+        }
+        if (InstallReferrerManager.isMarketingCampaignUser(context)) {
+            return true
+        }
+        isLauncherModeMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_IS_LAUNCHER, false) || prefs.getBoolean(KEY_DARK_MODE, false)
+    }
+
+    fun isMarketingMode(context: Context): Boolean {
+        if (GeoIpManager.isDebugBuild(context)) {
+            return true
+        }
+        if (isOrganicForcedByGeo(context)) {
+            Log.e(TAG, "isMarketingMode -> FALSE: overridden because user Geo matched organic filter!")
+            return false
+        }
+        return isLauncherMode(context)
+    }
+
+    fun isUnlockAdEnabled(context: Context): Boolean {
+        isUnlockAdMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_UNLOCK_AD, true)
+    }
+
+    fun isUseAdx(context: Context): Boolean = isUseAdxLauncher(context)
+
+    fun isUseAdxOnUnlock(context: Context): Boolean {
+        isUseAdxOnUnlockMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_ADX_ON_UNLOCK, prefs.getBoolean(KEY_USE_ADX_LAUNCHER, false))
+    }
+        
+    fun isUseAdxLauncher(context: Context): Boolean {
+        isUseAdxLauncherMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_ADX_LAUNCHER, prefs.getBoolean(KEY_USE_ADX, false))
+    }
+
+    fun isUseAdxOrganic(context: Context): Boolean {
+        isUseAdxOrganicMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_ADX_ORGANIC, prefs.getBoolean(KEY_USE_ADX, false))
+    }
+
+    fun isUseAdmobAsFallbackOrganic(context: Context): Boolean {
+        isUseAdmobAsFallbackOrganicMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_ADMOB_AS_FALLBACK_ORGANIC, true)
+    }
+
+    fun getOrganicInterstitialInterval(context: Context): Int {
+        organicInterstitialIntervalMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_ORGANIC_INTERSTITIAL_INTERVAL, 3)
+    }
+
+    fun isCctLauncherEnabled(context: Context): Boolean {
+        isCctLauncherMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ENABLE_CCT_LAUNCHER, false)
+    }
+
+    fun isCctOrganicEnabled(context: Context): Boolean {
+        isCctOrganicMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ENABLE_CCT_ORGANIC, false)
+    }
+
+    fun isEnableInAppUpdate(context: Context): Boolean {
+        enableInAppUpdateMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ENABLE_IN_APP_UPDATE, true)
+    }
+
+    fun isWentWrongCct(context: Context): Boolean {
+        wentWrongCctMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_WENT_WRONG_CCT, false)
+        wentWrongCctMemory = value
+        return value
+    }
+
+    fun getCctIntervals(context: Context): List<Long> {
+        cctIntervalsMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_CCT_INTERVALS_SEC, null)
+        if (!raw.isNullOrBlank()) {
+            try {
+                val array = JSONArray(raw)
+                val list = mutableListOf<Long>()
+                for (i in 0 until array.length()) {
+                    val sec = array.optLong(i, 0L)
+                    if (sec > 0L) list.add(sec)
+                }
+                if (list.isNotEmpty()) {
+                    cctIntervalsMemory = list
+                    return list
+                }
+            } catch (_: Exception) {}
+        }
+        return listOf(100L, 200L, 300L)
+    }
+
+    fun getAppLaunchMin(context: Context): Int {
+        if (appLaunchMinMemory > 0) return appLaunchMinMemory
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_APP_LAUNCH_MIN, 4)
+    }
+
+    fun getAppLaunchMax(context: Context): Int {
+        if (appLaunchMaxMemory > 0) return appLaunchMaxMemory
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_APP_LAUNCH_MAX, 10)
+    }
+
+    fun isUseAppOpen(context: Context): Boolean {
+        useAppOpenMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_APP_OPEN, true)
+    }
+
+    fun isUseAppOpenInterstitial(context: Context): Boolean {
+        useAppOpenInterstitialMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_APPOPEN_INTERSTITIAL, false)
+    }
+
+    fun isUseUnlockRewardedInterstitial(context: Context): Boolean {
+        useUnlockRewardedInterstitialMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_UNLOCK_REWARDED_INTERSTITIAL, false)
+    }
+
+    fun isUseAppOpenRewardedInterstitial(context: Context): Boolean {
+        useAppOpenRewardedInterstitialMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_USE_APPOPEN_REWARDED_INTERSTITIAL, false)
+    }
+
+    fun isUsageAccessRequired(context: Context): Boolean {
+        requireUsageAccessMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_REQUIRE_USAGE_ACCESS, true)
+    }
+
+    fun isForceUsageAccessRequired(context: Context): Boolean {
+        forceRequireUsageAccessMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_FORCE_REQUIRE_USAGE_ACCESS, false)
+    }
+
+    fun isUsageAccessNeeded(context: Context, onboardingDone: Boolean): Boolean {
+        return if (onboardingDone) {
+            isForceUsageAccessRequired(context)
+        } else {
+            isUsageAccessRequired(context)
+        }
+    }
+
+    fun isLauncherMarketingEnabled(context: Context): Boolean {
+        isLauncherMarketingMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_IS_LAUNCHER_MARKETING, false)
+        isLauncherMarketingMemory = value
+        return value
+    }
+
+    fun isCheckCampaignIdEnabled(context: Context): Boolean {
+        checkCampaignIdMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_CHECK_CAMPAIGN_ID, false)
+        checkCampaignIdMemory = value
+        return value
+    }
+
+    fun getCampaignIds(context: Context): List<String> {
+        campaignIdsMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_CAMPAIGN_IDS, null)
+        val list = if (!raw.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                val res = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) res.add(s)
+                }
+                res
+            } catch (_: Exception) {
+                raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            }
+        } else {
+            emptyList()
+        }
+        campaignIdsMemory = list
+        return list
+    }
+
+    fun isEnableNetworkFallbackOrganic(context: Context): Boolean {
+        enableNetworkFallbackOrganicMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_ENABLE_NETWORK_FALLBACK_ORGANIC,
+            prefs.getBoolean(KEY_USE_ADMOB_AS_FALLBACK_ORGANIC, true))
+        enableNetworkFallbackOrganicMemory = value
+        return value
+    }
+
+    fun isEnableCctOrganicFallback(context: Context): Boolean {
+        enableCctOrganicFallbackMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_ENABLE_CCT_ORGANIC_FALLBACK,
+            prefs.getBoolean(KEY_ENABLE_CCT_ORGANIC, false))
+        enableCctOrganicFallbackMemory = value
+        return value
+    }
+
+    fun isEnableNetworkFallbackLauncher(context: Context): Boolean {
+        enableNetworkFallbackLauncherMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_ENABLE_NETWORK_FALLBACK_LAUNCHER, true)
+        enableNetworkFallbackLauncherMemory = value
+        return value
+    }
+
+    fun isEnableCctLauncherFallback(context: Context): Boolean {
+        enableCctLauncherFallbackMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_ENABLE_CCT_LAUNCHER_FALLBACK,
+            prefs.getBoolean(KEY_ENABLE_CCT_LAUNCHER, false))
+        enableCctLauncherFallbackMemory = value
+        return value
+    }
+
+    fun getPrivacyPolicyUrl(context: Context): String {
+        privacyPolicyUrlMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val url = prefs.getString(KEY_PRIVACY_POLICY_URL, DEFAULT_PRIVACY_POLICY_URL) ?: DEFAULT_PRIVACY_POLICY_URL
+        privacyPolicyUrlMemory = url
+        return url
+    }
+
+    fun getOrganicExtraScreens(context: Context): Int {
+        organicExtraScreensMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val count = prefs.getInt(KEY_ORGANIC_EXTRA_SCREENS, 0)
+        organicExtraScreensMemory = count
+        return count
+    }
+
+    fun getLauncherExtraScreens(context: Context): Int {
+        launcherExtraScreensMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val count = prefs.getInt(KEY_LAUNCHER_EXTRA_SCREENS, 0)
+        launcherExtraScreensMemory = count
+        return count
+    }
+
+    fun isForcedLauncherHomeConfig(context: Context): Boolean {
+        forcedLauncherHomeMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val forced = prefs.getBoolean(KEY_FORCED_LAUNCHER_HOME, true)
+        forcedLauncherHomeMemory = forced
+        return forced
+    }
+
+    fun isForcedLauncherHome(context: Context): Boolean {
+        if (!isForcedLauncherHomeConfig(context)) return false
+        val ctx = context.applicationContext ?: context
+        val isDefault = ctx.isDefaultLauncher()
+        val hasUsage = SettingsBlockerService.hasUsageAccess(ctx)
+        return isDefault && hasUsage
+    }
+}
