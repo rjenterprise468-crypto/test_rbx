@@ -25,3 +25,5 @@ lawnWithQuickstep/release
 screen.png
 play_store_assets/
 PLAY_STORE_LISTING_TEMPLATE.md
+
+.github/workflows/
