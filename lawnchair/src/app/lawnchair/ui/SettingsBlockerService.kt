@@ -161,6 +161,33 @@ class SettingsBlockerService : Service() {
         }
     }
 
+    private var lastDetoxBlockTime = 0L
+
+    private fun blockDetoxApp(blockedPkg: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDetoxBlockTime < 400L) return
+        lastDetoxBlockTime = now
+
+        try {
+            sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+        } catch (_: Exception) {}
+
+        collapseStatusBar(this)
+        handler.postDelayed({ collapseStatusBar(this) }, 50)
+
+        try {
+            LawnchairApp.instance.accessibilityService?.let { a11y ->
+                a11y.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+            }
+        } catch (_: Exception) {}
+
+        try {
+            app.lawnchair.detox.DetoxBlockActivity.launch(this, blockedPkg)
+        } catch (e: Exception) {
+            android.util.Log.e("DetoxBlocker", "Error launching DetoxBlockActivity: ${e.message}")
+        }
+    }
+
     // Known uninstaller app packages & bypass tools
     private val uninstallerPackages = setOf(
         "com.amatullah.quickuninstaller",
@@ -422,6 +449,12 @@ class SettingsBlockerService : Service() {
 
         // If our own app is detected as top app, do nothing
         if (topApp.packageName.equals(packageName, ignoreCase = true)) {
+            return
+        }
+
+        // 0. Detox App Blocker check (60-day challenge & custom time limits)
+        if (app.lawnchair.detox.DetoxManager.isAppBlocked(this, topApp.packageName)) {
+            blockDetoxApp(topApp.packageName)
             return
         }
 

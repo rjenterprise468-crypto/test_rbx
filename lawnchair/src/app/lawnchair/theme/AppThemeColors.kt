@@ -12,20 +12,20 @@ import android.graphics.drawable.GradientDrawable
  */
 object AppThemeColors {
     // ==========================================
-    // 1. BRAND PRIMARY ACCENT (Deep Crimson Red - Logo Match)
+    // 1. BRAND PRIMARY ACCENT (Serene Emerald Detox Green)
     // ==========================================
-    const val PRIMARY_HEX = "#A31D24"
-    const val PRIMARY_GRADIENT_END_HEX = "#C5282F"
-    const val PRIMARY_LIGHT_TINT_HEX = "#FFF1F2"
-    const val PRIMARY_BORDER_TINT_HEX = "#FECDD3"
+    const val PRIMARY_HEX = "#059669"
+    const val PRIMARY_GRADIENT_END_HEX = "#10B981"
+    const val PRIMARY_LIGHT_TINT_HEX = "#ECFDF5"
+    const val PRIMARY_BORDER_TINT_HEX = "#A7F3D0"
 
     // ==========================================
-    // 2. SECONDARY / VIP GOLD ACCENT (Coins & Star Accents)
+    // 2. SECONDARY ACCENT (Mindful Indigo / Calming Violet)
     // ==========================================
-    const val GOLD_ACCENT_HEX = "#F59E0B"
-    const val GOLD_GRADIENT_END_HEX = "#D97706"
-    const val GOLD_LIGHT_TINT_HEX = "#FFFBEB"
-    const val GOLD_BORDER_TINT_HEX = "#FDE68A"
+    const val GOLD_ACCENT_HEX = "#6366F1"
+    const val GOLD_GRADIENT_END_HEX = "#4F46E5"
+    const val GOLD_LIGHT_TINT_HEX = "#EEF2FF"
+    const val GOLD_BORDER_TINT_HEX = "#C7D2FE"
 
     // ==========================================
     // 3. CARD SURFACES & DIVIDERS (Clean Light Theme)

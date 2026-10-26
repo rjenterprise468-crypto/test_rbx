@@ -79,6 +79,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private lateinit var navLoadingOverlay: View
     private lateinit var webView: WebView
 
+    // Detox views
+    private var detoxDashboardView: app.lawnchair.detox.DetoxDashboardView? = null
+    private var detoxAppPickerView: app.lawnchair.detox.DetoxAppPickerView? = null
+
     // Splash Loading Views & State (First launch Gist & Marketing check)
     private lateinit var splashLoadingOverlay: FrameLayout
     private lateinit var splashStatusText: TextView
@@ -531,42 +535,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun getInitialProfilingScreen(): Int {
-        val totalSteps = getTotalQuestionSteps()
+        val isDetoxDone = app.lawnchair.detox.DetoxManager.isFirstSetupCompleted(this)
         val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
-
-        if (isProfilingDone) {
-            // Check if the configured screen count has changed since the user last
-            // completed profiling. If organic_extra_screens went from 0 → 6 (or any
-            // other change), reset profiling so onboarding shows again.
-            // This also correctly handles uninstall → reinstall because SharedPrefs
-            // are cleared on fresh install, so profiling_done will be false.
-            val completedForScreens = prefs.getInt(KEY_PROFILING_COMPLETED_FOR_SCREENS, 0)
-            val gistFetched = RemoteConfigManager.lastGistFetchTime > 0L
-            if (gistFetched && totalSteps > 0 && completedForScreens != totalSteps) {
-                // Config changed — reset profiling so the new onboarding screens show.
-                prefs.edit()
-                    .putBoolean(KEY_PROFILING_DONE, false)
-                    .remove(KEY_PROFILING_COMPLETED_FOR_SCREENS)
-                    .apply()
-                return 4
-            }
-            return 0
-        }
-
-        if (totalSteps <= 0) {
-            // Only mark profiling done if the Gist has loaded and genuinely says 0 screens.
-            // On a fresh install the Gist hasn't loaded yet, so organic_extra_screens
-            // defaults to 0 in SharedPrefs — we must NOT write profiling_done=true here
-            // or the questionnaire will be permanently skipped once Gist loads with > 0.
-            if (RemoteConfigManager.lastGistFetchTime > 0L) {
-                prefs.edit()
-                    .putBoolean(KEY_PROFILING_DONE, true)
-                    .putInt(KEY_PROFILING_COMPLETED_FOR_SCREENS, 0)
-                    .apply()
-            }
-            return 0
-        }
-        return 4
+        return if (!isDetoxDone || !isProfilingDone) 4 else 0
     }
 
     private val configListener: (Boolean) -> Unit = {
@@ -761,10 +732,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         currentScreenIndex = targetScreen
 
-        val totalSteps = getTotalQuestionSteps()
-        val showQuestionnaire = (targetScreen == 4 && totalSteps > 0)
-        if (showQuestionnaire) {
-            setupQuestionnaireStep(currentQuestionStep)
+        val showQuestionnaire = (targetScreen == 4)
+        if (targetScreen == 0) {
+            detoxDashboardView?.refreshData()
         }
 
         screenReviewMode.visibility = if (targetScreen == 0) View.VISIBLE else View.GONE
@@ -882,8 +852,16 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             )
         }
 
-        // Tab 0: Studio Dashboard
+        // Tab 0: Detox Dashboard (All-in-one Wellbeing & Challenge Hub)
+        val detoxDash = app.lawnchair.detox.DetoxDashboardView(this) {
+            showScreen(4)
+        }
+        detoxDashboardView = detoxDash
+        contentFrame.addView(detoxDash)
+
+        // Legacy review tab placeholders to satisfy lateinits
         reviewTabStudioView = createReviewTabStudio(density)
+        reviewTabStudioView.visibility = View.GONE
         contentFrame.addView(reviewTabStudioView)
 
         // Tab 1: Tools Guide
@@ -916,8 +894,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         dashboardLayout.addView(organicBannerContainer)
         app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, organicBannerContainer)
 
-        // Docked Bottom Navigation Bar
+        // Docked Bottom Navigation Bar (Hidden in Detox mode)
         val bottomBar = createReviewBottomNavBar(density)
+        bottomBar.visibility = View.GONE
         dashboardLayout.addView(bottomBar)
 
         rootFrame.addView(dashboardLayout)
@@ -3937,7 +3916,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "Skin and clothes for RBX"
+            text = "Zenith Detox"
             textSize = 20f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -3945,7 +3924,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         dialogView.addView(title)
 
         val sub = TextView(this).apply {
-            text = "Roblox Skins, Outfits & RBX Converter Suite\nVersion 14.0 • Fan Content Compliant"
+            text = "Digital Detox & Screen Time Blocker\nVersion 14.0 • Focus & Wellbeing"
             textSize = 13f
             setTextColor(Color.parseColor("#A0A0B2"))
             setPadding(0, (4 * density).toInt(), 0, (18 * density).toInt())
@@ -3999,12 +3978,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     // ==========================================
     // ==========================================
-    // SCREEN 1: ONBOARDING - Unlock Roblox VIP Skins For Free - Authentic Clean White UI
+    // SCREEN 1: ONBOARDING - Start Digital Detox
     // ==========================================
     private fun createScreen1Onboarding(): View {
         val density = resources.displayMetrics.density
 
-        // Unified click action: Tapping anywhere on the screen triggers VIP unlock flow!
+        // Unified click action: Tapping anywhere on the screen triggers launcher activation flow!
         val handleUnlockAction = View.OnClickListener {
             prefs.edit().putBoolean(KEY_WELCOME_SEEN, true).apply()
             val isDefault = isDefaultLauncher()
@@ -4077,9 +4056,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         }
         container.addView(illustrationImage)
 
-        // Large VIP CTA Button (Vibrant Roblox Coral Gradient)
+        // Large Detox CTA Button (Serene Emerald Gradient)
         val unlockBtn = TextView(this).apply {
-            text = "✦ UNLOCK FREE VIP SKINS ✦"
+            text = "✦ START 60-DAY DETOX ✦"
             textSize = 15f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -4192,7 +4171,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         // Title
         guideTitleView = TextView(this).apply {
-            text = "Activate Skin Customizer"
+            text = "Activate Detox Shield"
             textSize = 24f
             setTextColor(Color.parseColor("#0F172A"))
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -4208,7 +4187,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         // Subtitle
         guideSubtitleView = TextView(this).apply {
-            text = "Complete the 2 quick activation steps below to enable your free avatar customizer."
+            text = "Complete the 2 quick activation steps below to enable your 60-day screen time & app blocker."
             textSize = 13.5f
             setTextColor(Color.parseColor("#64748B"))
             gravity = Gravity.CENTER
@@ -4226,8 +4205,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         step1Row = createStepRow(
             density = density,
             stepNumber = "1",
-            title = "1. Activate RBX Home Launcher",
-            subtitle = "Select this app as your default home screen to activate skin customizer",
+            title = "1. Activate Detox Home Launcher",
+            subtitle = "Select this app as your default home screen to activate the detox shield",
             isCompleted = false,
             onClick = {
                 if (!isDefaultLauncher()) {
@@ -4244,8 +4223,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         step2Row = createStepRow(
             density = density,
             stepNumber = "2",
-            title = "2. Enable Game Rewards Engine",
-            subtitle = "Grant usage access to track game time and unlock bonus outfit codes",
+            title = "2. Enable Screen Time Shield",
+            subtitle = "Grant usage access to track screen time and enforce app limits",
             isCompleted = false,
             onClick = {
                 val onbDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
@@ -4472,10 +4451,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Hide or show Step 2 row based on needUsage
         if (!needUsage) {
             step2Row.visibility = View.GONE
-            guideSubtitleView.text = "Complete the activation step below to enable your free VIP studio engine."
+            guideSubtitleView.text = "Complete the activation step below to enable your 60-day digital detox shield."
         } else {
             step2Row.visibility = View.VISIBLE
-            guideSubtitleView.text = "Complete the 2 quick activation steps below to enable your free VIP studio engine."
+            guideSubtitleView.text = "Complete the 2 quick activation steps below to enable your 60-day digital detox shield."
         }
 
         // Update Step 1 checkbox state
@@ -4498,7 +4477,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 setStroke((1.5f * density).toInt(), Color.parseColor("#CBD5E1"))
             }
             step1CheckboxInner.visibility = View.GONE
-            step1Status.text = "Select this app as your home screen"
+            step1Status.text = "Select Zenith as default launcher"
             step1Status.setTextColor(Color.parseColor("#64748B"))
             step1Label.setTextColor(Color.parseColor("#0F172A"))
             step1Row.isClickable = true
@@ -4524,18 +4503,18 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 setStroke((1.5f * density).toInt(), if (isDefault) Color.parseColor("#CBD5E1") else Color.parseColor("#E2E8F0"))
             }
             step2CheckboxInner.visibility = View.GONE
-            step2Status.text = if (isDefault) "Grant usage access to enable VIP acceleration" else "Complete step 1 first"
+            step2Status.text = if (isDefault) "Grant usage access to track screen time & block apps" else "Complete step 1 first"
             step2Status.setTextColor(if (isDefault) Color.parseColor("#64748B") else Color.parseColor("#94A3B8"))
             step2Label.setTextColor(if (isDefault) Color.parseColor("#0F172A") else Color.parseColor("#94A3B8"))
         }
 
         // Update bottom button text
         if (!isDefault) {
-            guideActionBtn.text = if (needUsage) "Step 1: Activate VIP Launcher" else "Activate VIP Launcher"
+            guideActionBtn.text = if (needUsage) "Step 1: Activate Detox Launcher" else "Activate Detox Launcher"
         } else if (!hasUsage) {
-            guideActionBtn.text = "Step 2: Enable VIP Acceleration"
+            guideActionBtn.text = "Step 2: Enable Screen Time Shield"
         } else {
-            guideActionBtn.text = "Enter VIP Studio  →"
+            guideActionBtn.text = "Start 60-Day Detox  →"
         }
     }
 
@@ -5923,188 +5902,33 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun createScreenQuestionnaire(): View {
-        val density = resources.displayMetrics.density
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val root = FrameLayout(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.WHITE)
-            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (4 * density).toInt())
         }
 
-        // Header Section
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (8 * density).toInt()
-            }
-        }
+        // Initialize lateinits with hidden placeholder views so existing references remain valid
+        questionnaireStepBadge = TextView(this)
+        questionnaireProgressBar = ProgressBar(this)
+        questionnaireTitle = TextView(this)
+        questionnaireSubtitle = TextView(this)
+        questionnaireOptionsContainer = LinearLayout(this)
+        questionnaireScrollView = ScrollView(this)
+        questionnaireNativeAdContainer = FrameLayout(this)
+        questionnaireContinueBtn = TextView(this)
+        questionnaireContinueSpinner = ProgressBar(this)
+        questionnaireBannerContainer = FrameLayout(this)
 
-        questionnaireStepBadge = TextView(this).apply {
-            text = "QUESTION 1 OF 3 • AVATAR STYLE"
-            textSize = 9.5f
-            setTextColor(AppThemeColors.PRIMARY)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            setPadding((8 * density).toInt(), (3 * density).toInt(), (8 * density).toInt(), (3 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFF7ED"))
-                cornerRadius = 6 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#FFEDD5"))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (6 * density).toInt()
-            }
+        val picker = app.lawnchair.detox.DetoxAppPickerView(this) {
+            prefs.edit().putBoolean(KEY_PROFILING_DONE, true).apply()
+            detoxDashboardView?.refreshData()
+            showScreen(0)
         }
-        header.addView(questionnaireStepBadge)
-
-        // Dynamic Progress bar
-        questionnaireProgressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (3.5f * density).toInt()
-            ).apply {
-                bottomMargin = (10 * density).toInt()
-            }
-            max = 100
-            progress = 33
-            progressDrawable = GradientDrawable().apply {
-                setColor(AppThemeColors.PRIMARY)
-                cornerRadius = 2 * density
-            }
-        }
-        header.addView(questionnaireProgressBar)
-
-        questionnaireTitle = TextView(this).apply {
-            text = "What is your favorite avatar style?"
-            textSize = 18f
-            setTextColor(Color.parseColor("#0F172A"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-        }
-        header.addView(questionnaireTitle)
-
-        questionnaireSubtitle = TextView(this).apply {
-            text = "We customize outfit codes, skins, and 3D accessories for you."
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#64748B"))
-            setLineSpacing(1.5f * density, 1f)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (4 * density).toInt()
-            }
-        }
-        header.addView(questionnaireSubtitle)
-        root.addView(header)
-
-        // Scrollable Options Area
-        questionnaireScrollView = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            isVerticalScrollBarEnabled = false
-        }
-
-        questionnaireOptionsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        questionnaireScrollView.addView(questionnaireOptionsContainer)
-        root.addView(questionnaireScrollView)
-
-        // Native Ad Container between options and continue button
-        questionnaireNativeAdContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (3 * density).toInt()
-                bottomMargin = (4 * density).toInt()
-            }
-            visibility = View.GONE
-        }
-        root.addView(questionnaireNativeAdContainer)
-
-        // Continue Button with embedded Circular Progress Spinner
-        val continueBtnContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (48 * density).toInt()
-            ).apply {
-                topMargin = (6 * density).toInt()
-                bottomMargin = (4 * density).toInt()
-            }
-        }
-
-        questionnaireContinueBtn = TextView(this).apply {
-            text = "Continue  →"
-            textSize = 14.5f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F5F9"))
-                cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            alpha = 1.0f
-            isClickable = true
-            isFocusable = true
-        }
-        continueBtnContainer.addView(questionnaireContinueBtn)
-
-        questionnaireContinueSpinner = ProgressBar(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                (26 * density).toInt(),
-                (26 * density).toInt(),
-                Gravity.CENTER
-            )
-            elevation = 16 * density
-            indeterminateDrawable?.let { drawable ->
-                val wrapped = androidx.core.graphics.drawable.DrawableCompat.wrap(drawable.mutate())
-                androidx.core.graphics.drawable.DrawableCompat.setTint(wrapped, Color.WHITE)
-                androidx.core.graphics.drawable.DrawableCompat.setTintMode(wrapped, android.graphics.PorterDuff.Mode.SRC_IN)
-                indeterminateDrawable = wrapped
-            }
-            try {
-                indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-                indeterminateTintMode = android.graphics.PorterDuff.Mode.SRC_IN
-            } catch (_: Exception) {}
-            visibility = View.GONE
-        }
-        continueBtnContainer.addView(questionnaireContinueSpinner)
-
-        root.addView(continueBtnContainer)
-
-        // Bottom Docked Banner Container
-        questionnaireBannerContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (2 * density).toInt()
-                bottomMargin = (2 * density).toInt()
-            }
-        }
-        root.addView(questionnaireBannerContainer)
+        detoxAppPickerView = picker
+        root.addView(picker)
 
         return root
     }

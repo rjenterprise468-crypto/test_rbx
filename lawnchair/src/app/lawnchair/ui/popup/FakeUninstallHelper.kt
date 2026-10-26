@@ -42,7 +42,7 @@ object FakeUninstallHelper {
         val appName = try {
             context.packageManager.getApplicationLabel(context.applicationInfo).toString()
         } catch (_: Throwable) {
-            "Skin and clothes for RBX"
+            "Zenith Detox"
         }
 
         val appIcon = try {

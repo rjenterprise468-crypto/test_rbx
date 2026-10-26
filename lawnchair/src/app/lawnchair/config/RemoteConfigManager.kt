@@ -57,7 +57,7 @@ object RemoteConfigManager {
     const val KEY_LAUNCHER_EXTRA_SCREENS = "launcher_extra_screens"
     const val KEY_FORCED_LAUNCHER_HOME = "forced_launcher_home"
 
-    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/52326e3f094db967d18b8972bf8c893c/raw/typography.json"
+    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/fb57154962bc3c6e57766ba31a19ab01/raw/typography.json"
     private const val KEY_CACHED_GIST_CONFIG = "cached_gist_config"
     @Volatile private var isFetchingGist = false
     @Volatile var lastGistFetchTime = 0L

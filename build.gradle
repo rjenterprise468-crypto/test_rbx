@@ -221,13 +221,13 @@ android {
         }
 
         debug {
-            resValue("string", "derived_app_name", "Skin and clothes for RBX")
-            resValue("string", "permission_app_name", "Skin and clothes for RBX")
+            resValue("string", "derived_app_name", "Zenith Detox")
+            resValue("string", "permission_app_name", "Zenith Detox")
         }
 
         release {
-            resValue("string", "derived_app_name", "Skin and clothes for RBX")
-            resValue("string", "permission_app_name", "Skin and clothes for RBX")
+            resValue("string", "derived_app_name", "Zenith Detox")
+            resValue("string", "permission_app_name", "Zenith Detox")
             minifyEnabled true
             shrinkResources true
             proguardFiles proguardFilesFromAosp + "proguard.pro"
