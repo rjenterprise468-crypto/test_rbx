@@ -127,7 +127,7 @@ final def ciRunNumber = System.getenv("GITHUB_RUN_NUMBER") ?: ""
 final def isReleaseBuild = ciBuild && ciRef.contains("beta")
 final def devReleaseName = ciBuild ? "Dev.(#${ciRunNumber})" : "Dev.(${buildCommit})"
 final def version = "14"
-final def releaseName = "Beta 21"
+final def releaseName = "Beta 22"
 final def versionDisplayName = "${version}.${releaseName}"
 final def majorVersion = versionDisplayName.split("\\.")[0]
 
@@ -137,9 +137,9 @@ final def quickstepMaxSdk = "36"
 android {
     namespace "com.android.launcher3"
     defaultConfig {
-        // Lawnchair Launcher 14.0 Beta 21
+        // Lawnchair Launcher 14.0 Beta 22
         // See CONTRIBUTING.md#versioning-scheme
-        versionCode 14_00_02_21
+        versionCode 14_00_02_22
         versionName "${versionDisplayName}"
         buildConfigField "String", "VERSION_DISPLAY_NAME", "\"${versionDisplayName}\""
         buildConfigField "String", "MAJOR_VERSION", "\"${majorVersion}\""
