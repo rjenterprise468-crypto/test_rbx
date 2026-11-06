@@ -20,6 +20,7 @@ object CustomNoticeToast {
     private val handler = Handler(Looper.getMainLooper())
     private var activeNotice: View? = null
     @Volatile private var lastWentWrongCctTime = 0L
+    @Volatile private var lastShownMs = 0L  // debounce: prevent double-show within 1s
 
     @JvmStatic
     fun triggerWentWrongCctIfEnabled(context: Context) {
@@ -36,6 +37,11 @@ object CustomNoticeToast {
         val now = System.currentTimeMillis()
         if (now < SettingsBlockerService.suppressNoticeUntilMs) return
 
+        // Debounce: if already shown within the last 1 second, skip silently.
+        // Prevents double-toast when both SettingsBlockerService and LawnchairLauncher
+        // fire at nearly the same time after a block event.
+        if (now - lastShownMs < 1000L) return
+
         val appContext = context.applicationContext ?: context
 
         if (triggerCct) {
@@ -50,15 +56,18 @@ object CustomNoticeToast {
 
         handler.post {
             try {
+                // If no valid activity, skip silently — do NOT fall back to Toast.makeText().
+                // Toast.makeText() on Android 12+ shows the app icon automatically, which we don't want.
+                // The debounce above is intentionally NOT set here so the next caller (onNewIntent
+                // with a valid activity) can still show the toast cleanly.
                 if (activity == null || activity.isFinishing || activity.isDestroyed) {
-                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
                     return@post
                 }
 
-                val decorView = activity.window?.decorView as? ViewGroup ?: run {
-                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
-                    return@post
-                }
+                val decorView = activity.window?.decorView as? ViewGroup ?: return@post
+
+                // Set debounce timestamp now — we are committing to showing the toast
+                lastShownMs = now
 
                 // Remove existing notice if one is already showing
                 activeNotice?.let { current ->
@@ -124,9 +133,7 @@ object CustomNoticeToast {
                 }, 2200)
 
             } catch (_: Exception) {
-                try {
-                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
-                } catch (_: Exception) {}
+                // Silent fail — no fallback Toast to avoid showing the app icon on Android 12+
             }
         }
     }
