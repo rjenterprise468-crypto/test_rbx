@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright 2022, Lawnchair
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -1178,8 +1178,25 @@ class LawnchairLauncher :
             SettingsBlockerService.allowSettingsTemporarily(60_000L)
         }
 
-        // Avoid the native RoleManager flow. Some OEMs restore the system Home task too quickly,
-        // which prevents the next permission step from starting reliably.
+        // Try RoleManager dialog first (Android 10+ / API 29+).
+        // Shows an inline chooser so the user never has to leave the app to pick the default launcher.
+        // If the dialog is unavailable or throws, fall through to the Settings-screen fallback below.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+                if (roleManager != null &&
+                    roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
+                    !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                    val roleIntent = roleManager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME)
+                    startActivity(roleIntent) // onResume detects default status change after dialog
+                    return
+                }
+            } catch (_: Exception) {
+                // RoleManager dialog failed or not supported on this device; fall through to Settings
+            }
+        }
+
+        // Fallback: open the system Home Settings screen (original behavior)
         val settingsIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or

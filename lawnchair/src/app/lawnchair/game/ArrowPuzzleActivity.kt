@@ -1,4 +1,4 @@
-package app.lawnchair.game
+﻿package app.lawnchair.game
 
 import android.app.Dialog
 import android.app.usage.UsageStats
@@ -4638,9 +4638,26 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         RemoteConfigManager.syncHomeComponentState(this)
         SettingsBlockerService.allowSettingsTemporarily(60_000L)
 
-        // Avoid the native RoleManager flow. On some OEM builds it can finish the chooser and then
-        // immediately restore the system Home task before the app has a chance to continue to the
-        // Usage Access step. Use the direct Home Settings route instead.
+        // Try RoleManager dialog first (Android 10+ / API 29+).
+        // Shows an inline chooser so the user never has to leave the app to pick the default launcher.
+        // If the dialog is unavailable or throws, fall through to the Settings-screen fallback below.
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+                if (roleManager != null &&
+                    roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
+                    !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                    val roleIntent = roleManager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME)
+                    roleSelectionInProgress = true
+                    startActivityForResult(roleIntent, 9901) // onActivityResult(9901) handles the result
+                    return
+                }
+            } catch (_: Exception) {
+                // RoleManager dialog failed or not supported on this device; fall through to Settings
+            }
+        }
+
+        // Fallback: open the system Home Settings screen (original behavior)
         roleSelectionInProgress = false
 
         val homeIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
