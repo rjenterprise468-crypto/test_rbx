@@ -1069,6 +1069,16 @@ class LawnchairLauncher :
                 return
             }
 
+            // USAGE ACCESS LOCK: If the kid should be on the usage access screen, redirect them back.
+            // This handles the Home button press: kid presses Home -> we land here -> redirect back.
+            // Works regardless of forced_launcher_home flag; only active during onboarding.
+            if (app.lawnchair.ui.SettingsBlockerService.isUsageAccessLockActive &&
+                !app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(this)) {
+                app.lawnchair.ui.SettingsBlockerService.lastUsageAccessLaunchMs = 0L  // bypass debounce for instant redirect
+                app.lawnchair.ui.SettingsBlockerService.openUsageAccessSettingsDirectly(this)
+                return
+            }
+
             val isForcedHomeConfig = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
             val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
 

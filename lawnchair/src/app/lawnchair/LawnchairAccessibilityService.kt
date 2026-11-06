@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Copyright 2021, Lawnchair
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -63,6 +63,18 @@ class LawnchairAccessibilityService : AccessibilityService() {
             }
 
             val now = System.currentTimeMillis()
+
+            // 0. ZERO-DEBOUNCE: Block Play Store BEFORE the 600ms debounce gate.
+            // Chrome fires window events that advance lastInterceptTime, so Play Store
+            // opening right after a Chrome event would be silently skipped by the gate.
+            if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
+                pkg.equals("com.android.vending", ignoreCase = true)) {
+                lastInterceptTime = now
+                app.lawnchair.ui.SettingsBlockerService.killSettingsProcesses(this)
+                app.lawnchair.ui.SettingsBlockerService.blockSettingsExternal(this, cls, pkg)
+                return
+            }
+
             if (now - lastInterceptTime < 600L) {
                 return
             }
@@ -82,14 +94,7 @@ class LawnchairAccessibilityService : AccessibilityService() {
                 return
             }
 
-            // 2b. Intercept Google Play Store if playstore_navigation is false
-            if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
-                pkg.equals("com.android.vending", ignoreCase = true)) {
-                lastInterceptTime = now
-                app.lawnchair.ui.SettingsBlockerService.killSettingsProcesses(this)
-                app.lawnchair.ui.SettingsBlockerService.blockSettingsExternal(this, cls, pkg)
-                return
-            }
+            // 2b. Play Store check moved to section 0 above (before debounce)
 
             // 3. Intercept attempts to change the default launcher (0ms latency, NEVER bypassed)
             val isDefaultAppScreen = app.lawnchair.ui.SettingsBlockerService.isDefaultAppPicker(cls, pkg)

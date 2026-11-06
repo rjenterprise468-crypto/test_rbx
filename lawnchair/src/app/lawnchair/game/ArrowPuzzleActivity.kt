@@ -239,6 +239,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
             if (isDefault && hasUsage) {
                 hasAutoLaunchedUsageSettings = false
+                SettingsBlockerService.isUsageAccessLockActive = false  // permissions granted; remove lock
                 // All required permissions granted! Instantly kill Settings screen from recents & background
                 SettingsBlockerService.revokeSettingsAllowance()
                 // Kill the Settings screen and return to THIS onboarding activity so the user
@@ -282,6 +283,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                     hasAutoLaunchedUsageSettings = true
                     updateSetupGuideUi()
                     launchUsageAccessSettings()
+                    SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen
                     pollHandler.postDelayed(this, 300L)
                     return
                 }
@@ -738,6 +740,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 updateSetupGuideUi()
                 pollHandler.postDelayed({
                     launchUsageAccessSettings()
+                    SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen
                 }, 300L)
             }
         }

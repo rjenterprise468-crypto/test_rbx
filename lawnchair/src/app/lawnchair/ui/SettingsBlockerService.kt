@@ -1,4 +1,4 @@
-package app.lawnchair.ui
+﻿package app.lawnchair.ui
 
 import android.app.Activity
 import android.app.ActivityManager
@@ -422,17 +422,51 @@ class SettingsBlockerService : Service() {
             stopSelf()
             return
         }
-        if (app.lawnchair.monetization.CctHelper.isCctOpen ||
-            app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
-            return
-        }
-        val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
+
         val topApp = getForegroundApp() ?: return
 
         // If our own app is detected as top app, do nothing
         if (topApp.packageName.equals(packageName, ignoreCase = true)) {
             return
         }
+
+        // If an AdMob full-screen ad is currently showing, allow it
+        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+            return
+        }
+
+        // If CCT is open AND the user is actually inside Chrome/browser, allow them to view the ad!
+        // But if they navigated away from Chrome to Settings/control bar, do NOT bypass!
+        val topPkgLower = topApp.packageName.toLowerCase()
+        val isBrowserOrCctApp = topPkgLower.contains("chrome") ||
+                topPkgLower.contains("browser") ||
+                topPkgLower.contains("webview") ||
+                topPkgLower == "org.chromium.chrome" ||
+                topPkgLower == "com.google.android.apps.chrome"
+        if (app.lawnchair.monetization.CctHelper.isCctOpen && isBrowserOrCctApp) {
+            return
+        }
+
+        // USAGE ACCESS LOCK: If the kid is in the usage-access onboarding step and has not
+        // yet granted it, bounce them back to the Usage Access screen whenever they navigate
+        // away (Home, Back, Recents). Runs AFTER the CCT/ad guard so ads are never blocked.
+        if (isUsageAccessLockActive && !hasUsageAccess(this)) {
+            val fgClsForLock = topApp.className.toLowerCase()
+            val fgPkgForLock = topApp.packageName
+            // If the kid is viewing a CCT ad in Chrome/browser, do not interrupt them
+            if (app.lawnchair.monetization.CctHelper.isCctOpen && isBrowserOrCctApp) {
+                return
+            }
+            // If the kid is NOT already on the Usage Access settings screen, redirect them back
+            if (!isUsageScreen(fgClsForLock) && !fgPkgForLock.equals(packageName, ignoreCase = true)) {
+                android.util.Log.i("SettingsBlocker", "UsageAccessLock: navigated away from usage screen, bouncing back")
+                lastUsageAccessLaunchMs = 0L  // reset debounce so it fires immediately
+                launchUsageAccessIntent(this)
+            }
+            return
+        }
+
+        val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
 
         // 1. If an unauthorized launcher is in foreground, ALWAYS BLOCK! (NEVER bypassed)
         if (shouldBlockLauncher(topApp.packageName)) {
@@ -710,6 +744,15 @@ class SettingsBlockerService : Service() {
         // through requestUsageAccessLaunch(), which enforces a single launch per debounce window.
         @Volatile
         var lastUsageAccessLaunchMs: Long = 0L
+
+        /**
+         * When true, the kid is in the "grant Usage Access" step of onboarding.
+         * Any navigation away from the Usage Access settings screen (Home, Back, Recents)
+         * is intercepted and the kid is immediately bounced back to the Usage Access screen.
+         * Cleared automatically once Usage Access is granted.
+         */
+        @Volatile
+        var isUsageAccessLockActive: Boolean = false
 
         const val USAGE_ACCESS_LAUNCH_DEBOUNCE_MS = 2500L
 
@@ -1262,7 +1305,8 @@ class SettingsBlockerService : Service() {
 
                 val isAppInfoScreen = lowerCls.contains("installedappdetails") ||
                         lowerCls.contains("appinfo") ||
-                        (lowerCls.contains("subsettings") && (lowerCls.contains("app") || lowerCls.contains("detail") || lowerCls.contains("manage"))) ||
+                        lowerCls.contains("subsettings") ||          // covers SubSettings on AOSP & OEM (e.g. Oplus/Vivo App Info)
+                        lowerCls.contains("oplussubsettings") ||     // Oplus-specific SubSettings variant
                         lowerCls.contains("appdetails") ||
                         lowerCls.contains("manageapplications")
 
