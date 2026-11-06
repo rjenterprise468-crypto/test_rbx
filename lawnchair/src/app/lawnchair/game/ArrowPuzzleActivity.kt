@@ -1,5 +1,6 @@
 package app.lawnchair.game
 
+import android.app.Dialog
 import android.app.usage.UsageStats
 import android.app.usage.UsageStatsManager
 import android.content.ComponentName
@@ -9,6 +10,7 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -127,7 +129,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             currentScreenIndex = targetScreen
         }
 
-        val interval = app.lawnchair.monetization.AdMobManager.organicInterstitialInterval
+        val interval = app.lawnchair.monetization.AdMobManager.getEffectiveInterstitialInterval(this)
         if (interval > 0 && appNavCounter % interval == 0) {
             app.lawnchair.monetization.AdMobManager.showAlternatingFullScreenAdOnNavigation(
                 this,
@@ -151,13 +153,21 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                             navLoadingOverlay.visibility = View.GONE
                         }
                         isNavigating = false
-                        onProceed()
+                        try {
+                            onProceed()
+                        } catch (e: Exception) {
+                            android.util.Log.e("ArrowPuzzleActivity", "Error executing navigation onProceed: ${e.message}", e)
+                        }
                     }
                 }
             )
         } else {
             isNavigating = false
-            onProceed()
+            try {
+                onProceed()
+            } catch (e: Exception) {
+                android.util.Log.e("ArrowPuzzleActivity", "Error executing navigation onProceed: ${e.message}", e)
+            }
         }
     }
 
@@ -210,6 +220,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private var isWaitingForUsageAccess = false
     private var defaultTracked = false
     private var hasAutoLaunchedUsageSettings = false
+    private var roleSelectionInProgress = false
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val checkPermissionsRunnable = object : Runnable {
@@ -230,19 +241,19 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 hasAutoLaunchedUsageSettings = false
                 // All required permissions granted! Instantly kill Settings screen from recents & background
                 SettingsBlockerService.revokeSettingsAllowance()
-                SettingsBlockerService.dismissAndKillSettings(this@ArrowPuzzleActivity, force = true)
+                // Kill the Settings screen and return to THIS onboarding activity so the user
+                // continues into the profiling survey / next screen. Without the explicit target
+                // override, dismissAndKillSettings would relaunch LawnchairLauncher (the desktop)
+                // when forced_launcher_home is off, dropping the user on the launcher home instead
+                // of the app right after they grant usage access.
+                SettingsBlockerService.dismissAndKillSettings(
+                    this@ArrowPuzzleActivity,
+                    force = true,
+                    targetClassOverride = ArrowPuzzleActivity::class.java,
+                )
                 stopPermissionsPolling()
                 prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
                 SettingsBlockerService.start(this@ArrowPuzzleActivity)
-
-                // Bring ArrowPuzzleActivity cleanly back to the front over Settings screen
-                val bringToFrontIntent = Intent(this@ArrowPuzzleActivity, ArrowPuzzleActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-                startActivity(bringToFrontIntent)
 
                 val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
                 if (!isProfilingDone) {
@@ -256,10 +267,16 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 return
             }
 
+            if (roleSelectionInProgress) {
+                pollHandler.postDelayed(this, 300L)
+                return
+            }
+
             if (isWaitingForDefault && isDefault && !hasUsage) {
                 if (needUsage) {
-                    // User just selected Arrow Puzzle as default launcher!
-                    // Transition immediately to Usage Access step
+                    // User just selected Arrow Puzzle as default launcher.
+                    // Wait until the role chooser has actually closed and the launcher state is stable
+                    // before launching Usage Access; otherwise Android can restore the system Home task.
                     isWaitingForDefault = false
                     isWaitingForUsageAccess = true
                     hasAutoLaunchedUsageSettings = true
@@ -614,12 +631,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val welcomeSeen = prefs.getBoolean(KEY_WELCOME_SEEN, false)
 
         if (isDefault && hasUsage) {
-            if (isProfilingDone) {
-                SettingsBlockerService.revokeSettingsAllowance()
-            }
-            stopPermissionsPolling()
-            prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
             SettingsBlockerService.start(this)
+            stopPermissionsPolling()
             if (!isProfilingDone) {
                 if (currentScreenIndex in 4..7) {
                     return
@@ -641,9 +654,18 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
 
+        if (app.lawnchair.monetization.CctHelper.handleActivityResume(this)) {
+            return
+        }
+
+        if (isDefaultLauncher()) {
+            app.lawnchair.monetization.UnlockAdReceiver.dismissRestoreDefaultNotification(this)
+        }
+
         // 1. Mandatory security check on resume (VPN or Developer Options)
         val secMsg = GeoIpManager.getSecurityBlockMessage(this)
         if (secMsg != null) {
+            app.lawnchair.monetization.AdMobManager.consumePendingChainCallback() // Discard pending callback
             val subMsg = GeoIpManager.getSecurityBlockSubtitle(this)
             showSplashRetry(secMsg, subMsg)
             GeoIpManager.showSecurityToast(this)
@@ -654,6 +676,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         } else if (isSplashActive && ::splashStatusText.isInitialized && splashStatusText.text.contains("Turn off")) {
             // User disabled VPN / Developer Options and returned to app!
             dismissSplashAndProceed()
+        }
+
+        val chainCb = app.lawnchair.monetization.AdMobManager.consumePendingChainCallback()
+        if (chainCb != null) {
+            chainCb.invoke()
+            return
         }
 
         // Periodically refresh Gist config in background if > 15s elapsed
@@ -691,6 +719,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val realUsage = SettingsBlockerService.hasUsageAccess(this)
         val hasUsage = !needUsage || realUsage
 
+        val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
         if (realUsage) {
             SettingsBlockerService.start(this)
         }
@@ -700,7 +729,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         updateScreenState()
 
         val welcomeSeen = prefs.getBoolean(KEY_WELCOME_SEEN, false)
-        if (welcomeSeen && isDefault && !hasUsage && needUsage) {
+        if (welcomeSeen && isDefault && !hasUsage && needUsage && !roleSelectionInProgress) {
             startPermissionsPolling()
             isWaitingForDefault = false
             if (!hasAutoLaunchedUsageSettings) {
@@ -731,6 +760,16 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             checkOrganicOnboardingState()
         }
         updateScreenState()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 9901) {
+            // RoleManager dialog finished. Do not immediately open Usage Access while Android is still
+            // unwinding the previous system Home task; wait a short settle window before checking again.
+            roleSelectionInProgress = false
+            pollHandler.postDelayed(checkPermissionsRunnable, 700L)
+        }
     }
 
     override fun onDestroy() {
@@ -2437,13 +2476,13 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val backBtn = TextView(this).apply {
             text = "← Back to Studio Tools"
             textSize = 13.5f
-            setTextColor(Color.parseColor("#38B6FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             setPadding((12 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#15202E"))
+                setColor(Color.parseColor("#221516"))
                 cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#38B6FF"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2778,7 +2817,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 val subBadge = TextView(this).apply {
                     text = "DEEP-DIVE CHAPTER"
                     textSize = 10f
-                    setTextColor(Color.parseColor("#38B6FF"))
+                    setTextColor(AppThemeColors.PRIMARY)
                     setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 }
@@ -2933,13 +2972,13 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val backBtn = TextView(this).apply {
             text = "← Back to ${parentTool.title}"
             textSize = 13.5f
-            setTextColor(Color.parseColor("#38B6FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             setPadding((12 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#15202E"))
+                setColor(Color.parseColor("#221516"))
                 cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#38B6FF"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -3010,12 +3049,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val readTimeTag = TextView(this).apply {
             text = "📖 ${sub.readingTime}"
             textSize = 10.5f
-            setTextColor(Color.parseColor("#38B6FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#15202E"))
+                setColor(Color.parseColor("#221516"))
                 cornerRadius = 8 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#38B6FF"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY)
             }
         }
         subHeaderRow.addView(readTimeTag)
@@ -3064,9 +3103,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding((16 * density).toInt(), (14 * density).toInt(), (16 * density).toInt(), (14 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#101C2B"))
+                setColor(Color.parseColor("#1A1114"))
                 cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#1D3B5C"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -3078,7 +3117,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val pTitle = TextView(this).apply {
             text = "📐 Studio Parameters & Numerical Formulas"
             textSize = 14.5f
-            setTextColor(Color.parseColor("#58C0FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -3091,7 +3130,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val pContent = TextView(this).apply {
             text = sub.parameters
             textSize = 12.5f
-            setTextColor(Color.parseColor("#CFE6FA"))
+            setTextColor(Color.parseColor("#F8FAFC"))
             setLineSpacing(3 * density, 1f)
         }
         paramsCard.addView(pContent)
@@ -3956,7 +3995,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val privacyBtn = TextView(this).apply {
             text = "🛡️ View Privacy Policy"
             textSize = 15f
-            setTextColor(Color.parseColor("#38B6FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
             setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
             isClickable = true
@@ -3975,7 +4014,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val supportBtn = TextView(this).apply {
             text = "🛡️ Online Support & Policy"
             textSize = 15f
-            setTextColor(Color.parseColor("#38B6FF"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
             setPadding(0, (10 * density).toInt(), 0, (10 * density).toInt())
             isClickable = true
@@ -4593,10 +4632,17 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun launchDefaultHomeSettings() {
+        RemoteConfigManager.syncHomeComponentState(this)
         SettingsBlockerService.allowSettingsTemporarily(60_000L)
+
+        // Avoid the native RoleManager flow. On some OEM builds it can finish the chooser and then
+        // immediately restore the system Home task before the app has a chance to continue to the
+        // Usage Access step. Use the direct Home Settings route instead.
+        roleSelectionInProgress = false
 
         val homeIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
                     Intent.FLAG_ACTIVITY_NO_HISTORY or
                     Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
         }
@@ -4608,6 +4654,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         try {
             val manageIntent = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
                         Intent.FLAG_ACTIVITY_NO_HISTORY or
                         Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
             }
@@ -4625,35 +4672,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun launchUsageAccessSettings() {
-        android.util.Log.i("Step2Flow", "launchUsageAccessSettings: allowing settings temporarily and starting USAGE_ACCESS_SETTINGS for package: $packageName")
-        SettingsBlockerService.allowSettingsTemporarily(60_000L)
-        try {
-            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                data = Uri.parse("package:$packageName")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_NO_HISTORY or
-                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            try {
-                val fallbackIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_NO_HISTORY or
-                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                }
-                startActivity(fallbackIntent)
-            } catch (_: Exception) {
-                try {
-                    val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_NO_HISTORY or
-                                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                    }
-                    startActivity(settingsIntent)
-                } catch (_: Exception) {}
-            }
-        }
+        // Route through the single debounced gate in SettingsBlockerService. This is the onboarding
+        // owner of the Usage Access step, but LawnchairLauncher.onResume (brought forward as HOME the
+        // instant the app becomes default) and UnlockAdReceiver can race it. The shared debounce
+        // guarantees only one Usage Access launch happens per window, no matter who gets there first.
+        val launched = SettingsBlockerService.requestUsageAccessLaunch(this, requireDefault = true)
+        android.util.Log.i("Step2Flow", "launchUsageAccessSettings: requestUsageAccessLaunch launched=$launched for package: $packageName")
     }
 
     // ==========================================
@@ -6966,24 +6990,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun handleAppBack() {
-        val isForcedHome = RemoteConfigManager.isForcedLauncherHome(this)
-        // If forced_launcher_home is disabled OR both permissions are not enabled yet, allow normal exit/back navigation
-        if (!isForcedHome) {
-            if (currentScreenIndex == 4 && currentQuestionStep > 0) {
-                currentQuestionStep--
-                setupQuestionnaireStep(currentQuestionStep)
-                return
-            }
-            if (screen3Game.visibility == View.VISIBLE && webView.canGoBack()) {
-                webView.goBack()
-            } else {
-                finish()
-            }
-            return
-        }
-
-        // forced_launcher_home is true: user cannot exit until they complete the flow
-        // Block back completely if an interstitial ad is currently showing
+        // Block back completely if an ad is currently showing
         if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
             android.util.Log.d("ArrowPuzzleActivity", "Ad is currently showing. Blocking back command.")
             return
@@ -7021,10 +7028,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setupQuestionnaireStep(currentQuestionStep)
             return
         }
-        if (currentScreenIndex == 4) {
-            // Block backing out of questionnaire at step 0
-            return
-        }
         if (::screenCountry.isInitialized && screenCountry.visibility == View.VISIBLE) {
             showScreen(5)
             return
@@ -7034,8 +7037,183 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             return
         }
 
-        // Block back on all onboarding screens (welcome, setup guide, etc.)
-        return
+        // On Home screen (or root onboarding screen), handle two-tap back press to show exit confirmation dialog
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressTime > 2000L) {
+            lastBackPressTime = now
+            try {
+                CustomNoticeToast.show(this, "Press back again to exit")
+            } catch (_: Exception) {
+                android.widget.Toast.makeText(this, "Press back again to exit", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            lastBackPressTime = 0L
+            showExitConfirmationDialog()
+        }
+    }
+
+    private var lastBackPressTime = 0L
+    private var exitDialog: Dialog? = null
+
+    private fun showExitConfirmationDialog() {
+        if (isFinishing || isDestroyed) return
+        try {
+            exitDialog?.dismiss()
+        } catch (_: Exception) {}
+
+        val density = resources.displayMetrics.density
+        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar).apply {
+            setCancelable(true)
+            setCanceledOnTouchOutside(true)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            try {
+                window?.setFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE,
+                    android.view.WindowManager.LayoutParams.FLAG_SECURE
+                )
+            } catch (_: Exception) {}
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((24 * density).toInt(), (24 * density).toInt(), (24 * density).toInt(), (20 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = 20 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+            }
+            layoutParams = ViewGroup.LayoutParams(
+                (310 * density).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            elevation = 12 * density
+        }
+
+        val iconBox = TextView(this).apply {
+            text = "👋"
+            textSize = 36f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (12 * density).toInt()
+            }
+        }
+        card.addView(iconBox)
+
+        val titleView = TextView(this).apply {
+            text = "Exit App"
+            textSize = 19f
+            setTextColor(Color.parseColor("#0F172A"))
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (6 * density).toInt()
+            }
+        }
+        card.addView(titleView)
+
+        val messageView = TextView(this).apply {
+            text = "Are you sure you want to exit?"
+            textSize = 14f
+            setTextColor(Color.parseColor("#64748B"))
+            setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (22 * density).toInt()
+            }
+        }
+        card.addView(messageView)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (46 * density).toInt()
+            )
+        }
+
+        val cancelBtn = TextView(this).apply {
+            text = "Cancel"
+            textSize = 14.5f
+            setTextColor(Color.parseColor("#475569"))
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F5F9"))
+                cornerRadius = 12 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+            }
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            setOnClickListener {
+                try { dialog.dismiss() } catch (_: Exception) {}
+            }
+        }
+        btnRow.addView(cancelBtn)
+
+        val exitBtn = TextView(this).apply {
+            text = "Exit"
+            textSize = 14.5f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            gravity = Gravity.CENTER
+            background = AppThemeColors.createPrimaryButtonGradient(12 * density)
+            elevation = 3 * density
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener {
+                try { dialog.dismiss() } catch (_: Exception) {}
+                triggerExitAdChainAndClose()
+            }
+        }
+        btnRow.addView(exitBtn)
+
+        card.addView(btnRow)
+
+        dialog.setContentView(card)
+        dialog.show()
+        exitDialog = dialog
+    }
+
+    private fun triggerExitAdChainAndClose() {
+        app.lawnchair.monetization.AdMobManager.triggerExitSingleTapAdChain(
+            activity = this,
+            onShowLoading = {
+                runOnUiThread {
+                    if (::navLoadingOverlay.isInitialized) {
+                        navLoadingOverlay.visibility = View.VISIBLE
+                    }
+                }
+            },
+            onHideLoading = {
+                runOnUiThread {
+                    if (::navLoadingOverlay.isInitialized) {
+                        navLoadingOverlay.visibility = View.GONE
+                    }
+                }
+            },
+            onProceed = {
+                runOnUiThread {
+                    if (::navLoadingOverlay.isInitialized) {
+                        navLoadingOverlay.visibility = View.GONE
+                    }
+                    finishAffinity()
+                }
+            }
+        )
     }
 
     @Suppress("OVERRIDE_DEPRECATION")

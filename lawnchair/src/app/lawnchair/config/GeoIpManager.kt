@@ -206,17 +206,15 @@ object GeoIpManager {
     }
 
     /**
-     * Master security validator:
-     * 1. If VPN is active -> BLOCKED on both Debug and Release.
-     * 2. If IP is from a Datacenter / Cloud / Hosting provider -> BLOCKED on both.
-     * 3. If Developer Options are enabled:
-     *    - On DEBUG builds: ALLOWED (developer testing).
-     *    - On RELEASE builds: BLOCKED (Google Play bot / tester safety).
-     * 4. If Root is detected:
-     *    - On DEBUG builds: ALLOWED (developer testing).
-     *    - On RELEASE builds: BLOCKED (reverse engineering / bot safety).
+     * Checks fundamental network/device security before fetching Gist.
+     * ONLY checks:
+     * 1. Active VPN (isVpnActive)
+     * 2. Datacenter / Proxy IP (cachedIsHostingOrVpn)
+     * 3. Rooted device on Release build (!isDebugBuild && isDeviceRooted)
+     *
+     * Developer Options is NEVER checked here so Gist fetch is never blocked by Developer Options.
      */
-    fun isSecurityBypassNeeded(context: Context): Boolean {
+    fun isPreGistSecurityBypass(context: Context): Boolean {
         // 1. Device VPN check (Blocks on all build types)
         if (isVpnActive(context)) {
             Log.e(TAG, "🛡️ [SECURITY BLOCK] VPN active on device! Forcing clean organic mode & blocking Gist.")
@@ -230,17 +228,7 @@ object GeoIpManager {
             return true
         }
 
-        // 3. Developer Options check (Permitted for Debug builds, strictly blocked on Release)
-        if (!isDebugBuild(context)) {
-            if (isDeveloperOptionsEnabled(context)) {
-                Log.e(TAG, "🛡️ [SECURITY BLOCK] Developer Options enabled in Release build! Forcing clean organic mode & blocking Gist.")
-                return true
-            }
-        } else {
-            Log.d(TAG, "Developer options permitted for Debug build.")
-        }
-
-        // 4. Root check (Permitted for Debug builds, strictly blocked on Release)
+        // 3. Root check (Permitted for Debug builds, strictly blocked on Release)
         if (!isDebugBuild(context)) {
             if (isDeviceRooted(context)) {
                 Log.e(TAG, "🛡️ [SECURITY BLOCK] Rooted device detected in Release build! Forcing clean organic mode & blocking Gist.")
@@ -253,11 +241,50 @@ object GeoIpManager {
         return false
     }
 
+    fun getPreGistSecurityBlockMessage(context: Context): String? {
+        val root = !isDebugBuild(context) && isDeviceRooted(context)
+        if (root) return "Rooted Device Detected"
+
+        val vpn = isVpnActive(context)
+        init(context)
+        val datacenter = cachedIsHostingOrVpn
+        return if (vpn || datacenter) "Turn off VPN" else null
+    }
+
+    /**
+     * Master security validator:
+     * 1. If VPN is active -> BLOCKED on both Debug and Release.
+     * 2. If IP is from a Datacenter / Cloud / Hosting provider -> BLOCKED on both.
+     * 3. If Root is detected -> BLOCKED on Release.
+     * 4. If Developer Options are enabled:
+     *    - On DEBUG builds: ALLOWED (developer testing).
+     *    - On RELEASE builds: Controlled by Gist "check_developer_options" flag (false by default).
+     */
+    fun isSecurityBypassNeeded(context: Context): Boolean {
+        // 1, 2, 3: Fundamental security (VPN, Datacenter, Root)
+        if (isPreGistSecurityBypass(context)) {
+            return true
+        }
+
+        // 4. Developer Options check (Permitted for Debug builds, controlled by RemoteConfig on Release)
+        val shouldCheckDev = RemoteConfigManager.isCheckDeveloperOptions(context)
+        if (!isDebugBuild(context) && shouldCheckDev) {
+            if (isDeveloperOptionsEnabled(context)) {
+                Log.e(TAG, "🛡️ [SECURITY BLOCK] Developer Options enabled in Release build (check_developer_options=true)! Forcing clean organic mode.")
+                return true
+            }
+        } else {
+            Log.d(TAG, "Developer options check skipped or permitted (shouldCheckDev=$shouldCheckDev, isDebug=${isDebugBuild(context)})")
+        }
+
+        return false
+    }
+
     /**
      * Returns an explicit warning message if security policy is triggered:
      * - "Rooted Device Detected" if device is rooted in release mode.
      * - "Turn off VPN" if VPN is active or datacenter IP detected.
-     * - "Turn off Developer Options" if developer options enabled in release mode.
+     * Note: Developer Options silently forces organic mode and NEVER displays a toast or block screen.
      */
     fun getSecurityBlockMessage(context: Context): String? {
         val root = !isDebugBuild(context) && isDeviceRooted(context)
@@ -266,12 +293,9 @@ object GeoIpManager {
         val vpn = isVpnActive(context)
         init(context)
         val datacenter = cachedIsHostingOrVpn
-        val dev = !isDebugBuild(context) && isDeveloperOptionsEnabled(context)
 
         return when {
-            (vpn || datacenter) && dev -> "Turn off VPN & Developer Options"
             vpn || datacenter -> "Turn off VPN"
-            dev -> "Turn off Developer Options"
             else -> null
         }
     }
@@ -281,9 +305,7 @@ object GeoIpManager {
         return when (msg) {
             "Rooted Device Detected" -> "This application cannot run on rooted or modified devices for security reasons."
             "Turn off VPN" -> "Please disconnect VPN and tap retry"
-            "Turn off Developer Options" -> "Please disable Developer Options in Settings and tap retry"
-            "Turn off VPN & Developer Options" -> "Please turn off VPN and Developer Options to continue"
-            else -> "Please disable VPN, Root or Developer Options and tap retry"
+            else -> "Please disable VPN or Root and tap retry"
         }
     }
 
@@ -293,9 +315,6 @@ object GeoIpManager {
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 try {
                     app.lawnchair.ui.CustomNoticeToast.show(context, msg)
-                } catch (_: Exception) {}
-                try {
-                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
                 } catch (_: Exception) {}
             }
         } catch (_: Exception) {}

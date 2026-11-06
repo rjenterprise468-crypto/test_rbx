@@ -470,7 +470,23 @@ public class RecentTasksList {
         if (task == null) return false;
         if (task.key != null && isBlockedSettingsPackage(task.key.getPackageName())) return true;
         ComponentName top = task.getTopComponent();
-        if (top != null && isBlockedSettingsPackage(top.getPackageName())) return true;
+        if (top != null) {
+            if (isBlockedSettingsPackage(top.getPackageName())) return true;
+            String cls = top.getClassName();
+            if (cls != null) {
+                String lowerCls = cls.toLowerCase();
+                if (lowerCls.contains("defaultapp") ||
+                        lowerCls.contains("defaulthome") ||
+                        lowerCls.contains("defaultlauncher") ||
+                        lowerCls.contains("default_app") ||
+                        lowerCls.contains("default_home") ||
+                        lowerCls.contains("role.ui") ||
+                        lowerCls.contains("rolemanager") ||
+                        lowerCls.contains("apppicker")) {
+                    return true;
+                }
+            }
+        }
         return false;
     }
 

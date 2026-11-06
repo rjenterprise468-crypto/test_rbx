@@ -43,6 +43,8 @@ class SettingsBlockerService : Service() {
     private var powerManager: PowerManager? = null
     private var lastBlockedTime = 0L
     private var lastDismissTime = 0L
+    private var lastHandledSettingsKey: String? = null
+    private var lastHandledSettingsAt = 0L
 
     @Volatile
     private var cachedOtherLaunchers: Map<String, Boolean> = emptyMap() // pkg -> isSystem
@@ -231,18 +233,8 @@ class SettingsBlockerService : Service() {
         collapseStatusBar(this)
         handler.postDelayed({ collapseStatusBar(this) }, 50)
 
-        // 3. Immediately launch HOME intent to dismiss dialog activity and return to desktop
-        try {
-            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            startActivity(homeIntent)
-        } catch (_: Exception) {}
-
-        // 4. Forcefully bring launcher activity to the front
+        // Do not bounce the user to the device Home screen while the launcher/app is trying to
+        // recover from a blocked Settings flow. Return directly to the app target instead.
         try {
             val targetClass = getAppTargetClass(this)
             val launchIntent = Intent(this, targetClass).apply {
@@ -412,9 +404,26 @@ class SettingsBlockerService : Service() {
 
     private data class ForegroundApp(val packageName: String, val className: String)
 
+    private fun shouldIgnoreRepeatedSettingsBlock(packageName: String, className: String, reason: String): Boolean {
+        val now = System.currentTimeMillis()
+        val key = "$reason|$packageName|$className"
+        val lastKey = lastHandledSettingsKey
+        if (lastKey == key && now - lastHandledSettingsAt < 1_500L) {
+            android.util.Log.i("SettingsBlocker", "Skipping repeated settings block for $key")
+            return true
+        }
+        lastHandledSettingsKey = key
+        lastHandledSettingsAt = now
+        return false
+    }
+
     private fun checkAndBlockSettings() {
         if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
             stopSelf()
+            return
+        }
+        if (app.lawnchair.monetization.CctHelper.isCctOpen ||
+            app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
             return
         }
         val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
@@ -443,21 +452,25 @@ class SettingsBlockerService : Service() {
             return
         }
 
+        // 3b. Google Play Store: ALWAYS BLOCK if playstore_navigation is false / not allowed!
+        if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
+            topApp.packageName.equals("com.android.vending", ignoreCase = true)) {
+            val now = System.currentTimeMillis()
+            if (now - lastBlockedTime > 300) {
+                lastBlockedTime = now
+                dismissAndKillSettings(this, force = true)
+                blockSettings(topApp.packageName, topApp.className)
+            }
+            return
+        }
+
         // 4. Default home / launcher selection: ALWAYS BLOCK if our app is default! (NEVER bypassed)
-        val lowerCls = topApp.className.toLowerCase()
-        val isDefaultAppScreen = lowerCls.contains("defaultapp") ||
-                lowerCls.contains("default_app") ||
-                lowerCls.contains("defaulthome") ||
-                lowerCls.contains("default_home") ||
-                lowerCls.contains("defaultlauncher") ||
-                lowerCls.contains("default_launcher") ||
-                lowerCls.contains("homeapp") ||
-                lowerCls.contains("homerole") ||
-                lowerCls.contains("role.ui")
+        val isDefaultAppScreen = isDefaultAppPicker(topApp.className, topApp.packageName)
         if (isDefaultAppScreen && isDefaultLauncher()) {
             val now = System.currentTimeMillis()
             if (now - lastBlockedTime > 300) {
                 lastBlockedTime = now
+                dismissAndKillSettings(this, force = true)
                 blockSettings(topApp.packageName, topApp.className)
             }
             return
@@ -465,27 +478,70 @@ class SettingsBlockerService : Service() {
 
         val now = System.currentTimeMillis()
         val lowerPkg = topApp.packageName.toLowerCase()
+        val lowerCls = topApp.className.toLowerCase()
+        val isPermissionControllerScreen = lowerPkg.contains("permissioncontroller")
         val isSettingsApp = topApp.packageName in blockedPackages ||
                 (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
                 lowerPkg.endsWith(".settings") ||
-                lowerPkg.contains(".settings.")
+                lowerPkg.contains(".settings.") ||
+                isPermissionControllerScreen
 
-        // 4b. If usage access is ALREADY granted and user is on a Usage Access settings screen:
-        // NEVER allow access! A kid could use this to toggle off usage access and bypass the launcher!
-        if (isSettingsApp && isUsageScreen(lowerCls) && hasUsageAccess(this)) {
-            android.util.Log.i("SettingsBlocker", "Usage access already granted! Instantly blocking Usage Access screen: ${topApp.className}")
-            revokeSettingsAllowance()
-            dismissAndKillSettings(this, force = true)
-            if (now - lastBlockedTime > 300) {
-                lastBlockedTime = now
-                blockSettings(topApp.packageName, topApp.className)
+        // 4b. If usage access is already granted while the user is on the Settings / permission controller UI,
+        // force-close it immediately. Some OEMs show a generic permission controller activity instead of a
+        // usage-specific Settings class name, so we cannot rely only on lowerCls.contains("usage").
+        if (isSettingsApp && hasUsageAccess(this)) {
+            val isUsageConfigScreen = isUsageScreen(lowerCls) || isPermissionControllerScreen
+            if (isUsageConfigScreen) {
+                val isForced = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
+                val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
+                val profDone = puzzlePrefs.getBoolean("profiling_done", false)
+                if (isForced && !profDone) {
+                    val targetClass = getAppTargetClass(this)
+                    try {
+                        val launchIntent = Intent(this, targetClass).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        }
+                        startActivity(launchIntent)
+                    } catch (_: Exception) {}
+                    dismissAndKillSettings(this, force = true)
+                    return
+                }
+                if (shouldIgnoreRepeatedSettingsBlock(topApp.packageName, topApp.className, "usage_access_already_granted")) {
+                    return
+                }
+                android.util.Log.i("SettingsBlocker", "Usage access already granted! Instantly blocking Usage Access screen: ${topApp.className}")
+                revokeSettingsAllowance()
+                dismissAndKillSettings(this, force = true)
+                if (now - lastBlockedTime > 300) {
+                    lastBlockedTime = now
+                    blockSettings(topApp.packageName, topApp.className)
+                }
+                return
             }
-            return
         }
 
-        // 4c. If settings were temporarily allowed during setup (e.g. usage access screen handoff)
+        // 4c. If settings were temporarily allowed during setup (e.g. usage access screen handoff),
+        // but the required setup is already complete, override the temporary allow window and close
+        // the settings screen immediately so the app lands back on the launcher/puzzle flow.
         if (now < allowSettingsUntilMs || now < suppressNoticeUntilMs) {
             if (isSettingsApp && hasUsageAccess(this)) {
+                val completedSetup = isDefaultLauncher() && hasUsageAccess(this)
+                val isUsageConfigScreen = isUsageScreen(lowerCls) || isPermissionControllerScreen
+                if (completedSetup && isUsageConfigScreen) {
+                    if (shouldIgnoreRepeatedSettingsBlock(topApp.packageName, topApp.className, "usage_access_setup_complete")) {
+                        return
+                    }
+                    android.util.Log.i("SettingsBlocker", "Setup complete while Usage Access is still allowed: overriding temporary window and returning to app.")
+                    revokeSettingsAllowance()
+                    dismissAndKillSettings(this, force = true)
+                    return
+                }
+                if (shouldIgnoreRepeatedSettingsBlock(topApp.packageName, topApp.className, "usage_access_granted_in_settings")) {
+                    return
+                }
                 android.util.Log.i("SettingsBlocker", "Usage access granted while in Settings! Instantly killing Settings screen.")
                 revokeSettingsAllowance()
                 dismissAndKillSettings(this, force = true)
@@ -495,8 +551,8 @@ class SettingsBlockerService : Service() {
         }
 
         // 5. Critical Restricted Screens (App Info, Usage Access, Special Access, Device Admin, Permission Controller):
-        // ALWAYS BLOCK when our launcher is default OR when forced home is enabled!
-        if (isDefaultLauncher() || isForcedHome) {
+        // ALWAYS BLOCK when both permissions are enabled!
+        if (isDefaultLauncher() && hasUsageAccess(this)) {
             val isDefaultApp = isDefaultAppPicker(topApp.className, topApp.packageName)
             if (isRestrictedScreen(topApp.packageName, topApp.className, now)) {
                 // If kid tries to switch default home, NEVER DEBOUNCE: KILL INSTANTLY!
@@ -518,6 +574,19 @@ class SettingsBlockerService : Service() {
     }
 
     private fun getForegroundApp(): ForegroundApp? {
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val processes = am?.runningAppProcesses
+            val fgProcess = processes?.firstOrNull { it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND }
+            if (fgProcess != null) {
+                if (fgProcess.processName == "com.android.vending") {
+                    return ForegroundApp("com.android.vending", "")
+                }
+                if (fgProcess.processName.contains("permissioncontroller")) {
+                    return ForegroundApp(fgProcess.processName, "com.android.permissioncontroller.role.ui.DefaultAppActivity")
+                }
+            }
+        } catch (_: Exception) {}
         val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
         val now = System.currentTimeMillis()
 
@@ -558,17 +627,20 @@ class SettingsBlockerService : Service() {
     private fun blockSettings(pkg: String = "", cls: String = "") {
         val now = System.currentTimeMillis()
         val lowerCls = cls.toLowerCase()
-        if (now < allowSettingsUntilMs || now < suppressNoticeUntilMs) {
+        val lowerPkg = pkg.toLowerCase()
+        val isDefaultApp = isDefaultAppPicker(cls, pkg)
+        val isPlayStore = !app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
+                lowerPkg == "com.android.vending"
+        val canBypass = !isPlayStore && !(isDefaultApp && isDefaultLauncher())
+        if (canBypass && (now < allowSettingsUntilMs || now < suppressNoticeUntilMs)) {
             val isRestricted = (isUsageScreen(lowerCls) && hasUsageAccess(this)) ||
-                    (isDefaultLauncher() && (lowerCls.contains("defaultapp") || lowerCls.contains("defaulthome") || lowerCls.contains("defaultlauncher")))
+                    (isDefaultLauncher() && isDefaultApp)
             if (isRestricted) {
                 revokeSettingsAllowance()
             } else {
                 return
             }
         }
-
-        val isDefaultApp = isDefaultAppPicker(cls, pkg)
 
         // 1. Collapse native notification shade / quick settings immediately
         collapseStatusBar(this)
@@ -577,22 +649,15 @@ class SettingsBlockerService : Service() {
         // 2. Dismiss and kill Settings tasks & dialogs from background and recents (force=true for default app screens)
         dismissAndKillSettings(this, force = isDefaultApp)
 
-        // 3. Immediately launch HOME intent so window manager switches away from restricted screen
-        try {
-            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            startActivity(homeIntent)
-        } catch (_: Exception) {}
+        val targetClass = getAppTargetClass(this)
+        val isTargetLauncher = targetClass == LawnchairLauncher::class.java
 
+        // Never send the user to the system Home screen during the app recovery flow.
+        // We must resume the launcher/app target directly so the screen does not blank and then jump home.
         val noticeMessage = if (isDefaultApp) MSG_LAUNCHER_BLOCKED else "Something went wrong"
 
         // 4. Forcefully bring launcher activity to the front
         try {
-            val targetClass = getAppTargetClass(this)
             val launchIntent = Intent(this, targetClass).apply {
                 action = ACTION_INTERCEPTED_SETTINGS
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -605,14 +670,8 @@ class SettingsBlockerService : Service() {
             startActivity(launchIntent)
         } catch (_: Exception) {}
 
-        // 5. If accessibility service is active, dismiss the blocked settings screen via BACK
-        if (LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
-            try {
-                LawnchairApp.instance.accessibilityService?.let { a11y ->
-                    a11y.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                }
-            } catch (_: Exception) {}
-        }
+        // 5. Do not inject BACK or HOME after the flow is complete. That causes the task to unwind to
+        // the system Home launcher instead of landing back inside the app.
 
         // 6. Immediately show top-middle banner on the foreground activity (unless suppressed, e.g. during onboarding completion)
         if (now >= suppressNoticeUntilMs) {
@@ -642,6 +701,32 @@ class SettingsBlockerService : Service() {
 
         @Volatile
         var suppressNoticeUntilMs: Long = 0L
+
+        // Timestamp of the last Usage Access launch, used to debounce concurrent launches.
+        // Multiple independent paths (ArrowPuzzleActivity onboarding poll, LawnchairLauncher.onResume
+        // once the OS brings it forward as HOME, and UnlockAdReceiver) all tried to open Usage Access
+        // the instant the app became default launcher, producing 2-3 concurrent launches that thrashed
+        // the task stack and let aggressive OEMs restore the system Home task. All callers now go
+        // through requestUsageAccessLaunch(), which enforces a single launch per debounce window.
+        @Volatile
+        var lastUsageAccessLaunchMs: Long = 0L
+
+        const val USAGE_ACCESS_LAUNCH_DEBOUNCE_MS = 2500L
+
+        @JvmStatic
+        fun shouldOverrideTemporarySettingsAllowance(
+            isDefaultLauncher: Boolean,
+            hasUsageAccess: Boolean,
+            isUsageScreen: Boolean,
+            currentTime: Long,
+            allowSettingsUntilMs: Long,
+            suppressNoticeUntilMs: Long = 0L
+        ): Boolean {
+            return isDefaultLauncher &&
+                    hasUsageAccess &&
+                    isUsageScreen &&
+                    (currentTime < allowSettingsUntilMs || currentTime < suppressNoticeUntilMs)
+        }
 
         @JvmStatic
         fun suppressNoticeTemporarily(durationMs: Long = 3000L) {
@@ -674,6 +759,7 @@ class SettingsBlockerService : Service() {
             try {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 val settingsPkgs = listOf(
+                    "com.android.vending",
                     "com.android.settings",
                     "com.vivo.settings",
                     "com.google.android.settings.intelligence",
@@ -698,50 +784,71 @@ class SettingsBlockerService : Service() {
 
         @JvmStatic
         fun getAppTargetClass(context: Context): Class<*> {
-            val isForced = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(context)
-            if (!isForced) {
-                return LawnchairLauncher::class.java
-            }
             val puzzlePrefs = context.getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
             val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
             val profDone = puzzlePrefs.getBoolean("profiling_done", false)
-            return if (context.isDefaultLauncher() && onbDone && profDone) {
-                LawnchairLauncher::class.java
-            } else {
-                app.lawnchair.game.ArrowPuzzleActivity::class.java
+            // During setup (onboarding or profiling survey not finished), ALWAYS return to the
+            // onboarding activity. The previous version gated this on the raw forced_launcher_home
+            // config flag (isForcedLauncherHomeConfig); when that flag is off, granting usage access
+            // or setting default dropped the user on the LawnchairLauncher desktop (or the OEM home)
+            // with a "something went wrong" toast instead of continuing the app. The known-good build
+            // effectively returned to the puzzle until setup completed (its flag was derived from
+            // default+usage, which are both true at that moment), so this restores that behavior
+            // independent of the flag.
+            if (!onbDone || !profDone) {
+                return app.lawnchair.game.ArrowPuzzleActivity::class.java
             }
+            // Setup finished: home is the launcher desktop.
+            return LawnchairLauncher::class.java
         }
 
         @JvmStatic
-        fun dismissAndKillSettings(context: Context, force: Boolean = false) {
+        @JvmOverloads
+        fun dismissAndKillSettings(context: Context, force: Boolean = false, targetClassOverride: Class<*>? = null) {
             val now = System.currentTimeMillis()
             if (!force && (now < allowSettingsUntilMs || now < suppressNoticeUntilMs)) return
-            if (!force && now - lastDismissKillMs < 300L) return
+
+            // Prevent the Settings/permission screen from being closed and relaunch-triggered in a
+            // tight loop. This is especially important when usage access is already granted and the
+            // app keeps seeing the same Settings screen repeatedly.
+            if (now - lastDismissKillMs < 600L) return
+
             lastDismissKillMs = now
             if (force) {
                 allowSettingsUntilMs = 0L
             }
 
-            try {
-                context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
-            } catch (_: Exception) {}
-            try {
-                val targetCls = getAppTargetClass(context)
-                val appIntent = Intent(context, targetCls).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-                context.startActivity(appIntent)
-            } catch (_: Exception) {}
-
-            if (LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
                 try {
-                    LawnchairApp.instance.accessibilityService?.let { a11y ->
-                        a11y.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-                    }
+                    context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
                 } catch (_: Exception) {}
             }
+
+            // Do not send a BACK/Home key into the Settings task. That causes Android to unwind
+            // back to the system Home screen instead of returning to our own app target.
+            try {
+                // When a caller knows exactly where the user should land (e.g. onboarding completion
+                // must return to ArrowPuzzleActivity to continue the profiling survey), honor that
+                // override. Otherwise fall back to the state-derived target. This prevents the app
+                // from dropping the user on the LawnchairLauncher desktop (or the OEM home) right
+                // after granting usage access when forced_launcher_home is off.
+                val targetCls = targetClassOverride ?: getAppTargetClass(context)
+                val appIntent = Intent(context, targetCls).apply {
+                    action = ACTION_INTERCEPTED_SETTINGS
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
+                    putExtra(EXTRA_NOTICE_MESSAGE, "Permission flow complete")
+                }
+                Handler(Looper.getMainLooper()).post {
+                    context.startActivity(appIntent)
+                }
+            } catch (_: Exception) {}
+
+            // Clean handoff: do not inject BACK key which closes ArrowPuzzleActivity on transition
             killSettingsProcesses(context)
             Handler(Looper.getMainLooper()).postDelayed({
                 killSettingsProcesses(context)
@@ -756,12 +863,50 @@ class SettingsBlockerService : Service() {
 
         @JvmStatic
         fun openUsageAccessSettingsDirectly(context: Context) {
+            // Route through the central debounced gate so concurrent callers cannot stack
+            // multiple Usage Access launches when the app becomes default launcher.
+            requestUsageAccessLaunch(context, requireDefault = true)
+        }
+
+        /**
+         * Central, debounced entry point for opening the Usage Access screen.
+         *
+         * Returns true only if a launch was actually issued. Skips the launch when usage access is
+         * already granted, when [requireDefault] is true and the app is not yet the default launcher
+         * (the onboarding invariant is default-first), or when another launch happened within
+         * [USAGE_ACCESS_LAUNCH_DEBOUNCE_MS]. This is what prevents the onboarding loop: previously
+         * ArrowPuzzleActivity's poll and LawnchairLauncher.onResume both fired the instant the app
+         * flipped to default, launching the settings screen 2-3 times and thrashing the task stack.
+         */
+        @JvmStatic
+        fun requestUsageAccessLaunch(context: Context, requireDefault: Boolean = true): Boolean {
+            val now = System.currentTimeMillis()
+            if (hasUsageAccess(context)) {
+                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, usage access already granted")
+                return false
+            }
+            if (requireDefault && !context.isDefaultLauncher()) {
+                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, app is not default launcher yet")
+                return false
+            }
+            val sinceLast = now - lastUsageAccessLaunchMs
+            if (sinceLast < USAGE_ACCESS_LAUNCH_DEBOUNCE_MS) {
+                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, debounced (last launch ${sinceLast}ms ago)")
+                return false
+            }
+            lastUsageAccessLaunchMs = now
+            launchUsageAccessIntent(context)
+            return true
+        }
+
+        private fun launchUsageAccessIntent(context: Context) {
             allowSettingsTemporarily(60_000L)
-            android.util.Log.i("SettingsBlocker", "openUsageAccessSettingsDirectly: opening usage access directly without opening app")
+            android.util.Log.i("SettingsBlocker", "launchUsageAccessIntent: opening usage access")
             try {
                 val intent = Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
                     data = Uri.parse("package:${context.packageName}")
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
                             Intent.FLAG_ACTIVITY_NO_HISTORY or
                             Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 }
@@ -845,16 +990,24 @@ class SettingsBlockerService : Service() {
         }
 
         fun dismissUninstallDialogExternal(context: Context) {
-            try {
-                context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
-            } catch (_: Exception) {}
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+                try {
+                    context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+                } catch (_: Exception) {}
+            }
             collapseStatusBar(context)
             try {
-                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                val targetClass = getAppTargetClass(context)
+                val appIntent = Intent(context, targetClass).apply {
+                    action = ACTION_INTERCEPTED_SETTINGS
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
+                    putExtra(EXTRA_NOTICE_MESSAGE, "Something went wrong")
                 }
-                context.startActivity(homeIntent)
+                context.startActivity(appIntent)
             } catch (_: Exception) {}
         }
 
@@ -877,6 +1030,9 @@ class SettingsBlockerService : Service() {
         }
 
         fun shouldBlockLauncherExternal(context: Context, pkg: String): Boolean {
+            if (!app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(context)) {
+                return false
+            }
             val lower = pkg.toLowerCase()
             if (lower == context.packageName.toLowerCase()) return false
             return try {
@@ -887,7 +1043,8 @@ class SettingsBlockerService : Service() {
                 if (!isSystem) {
                     true
                 } else {
-                    !context.isDefaultLauncher()
+                    val isForced = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(context)
+                    isForced && !context.isDefaultLauncher()
                 }
             } catch (_: Exception) {
                 false
@@ -895,9 +1052,11 @@ class SettingsBlockerService : Service() {
         }
 
         fun blockOtherLauncherExternal(context: Context, otherPkg: String) {
-            try {
-                context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
-            } catch (_: Exception) {}
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S) {
+                try {
+                    context.sendBroadcast(Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS))
+                } catch (_: Exception) {}
+            }
             collapseStatusBar(context)
             try {
                 val targetClass = getAppTargetClass(context)
@@ -937,6 +1096,7 @@ class SettingsBlockerService : Service() {
         }
 
         val blockedPackages = setOf(
+            "com.android.vending",
             "com.android.settings",
             "com.android.systemui.settings",
             "com.google.android.settings.intelligence",
@@ -985,9 +1145,11 @@ class SettingsBlockerService : Service() {
                     lowerCls.contains("preferredactivity") ||
                     lowerCls.contains("preferredapp") ||
                     (lowerPkg.contains("permissioncontroller") && (
+                        lowerCls.isEmpty() ||
                         lowerCls.contains("role") ||
                         lowerCls.contains("home") ||
-                        lowerCls.contains("default")
+                        lowerCls.contains("default") ||
+                        lowerCls.contains("picker")
                     ))
         }
 
@@ -1003,8 +1165,29 @@ class SettingsBlockerService : Service() {
                 return true // ALWAYS BLOCK! ZERO LOOPHOLE!
             }
 
-            // 0. If settings are temporarily allowed (during onboarding or permission setup), allow other settings!
+            // Google Play Store: IF playstore_navigation is false, ALWAYS BLOCK! ZERO LOOPHOLE!
+            if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(context) &&
+                lowerPkg == "com.android.vending") {
+                return true
+            }
+
+            // 0. If settings are temporarily allowed (during onboarding or permission setup), allow
+            // other settings unless the required setup is already complete. Once both the launcher
+            // and usage access checks pass, the temporary allowance must be overridden so the user
+            // cannot stay trapped on the system permission screen.
             if (now < allowSettingsUntilMs || now < suppressNoticeUntilMs) {
+                if (shouldOverrideTemporarySettingsAllowance(
+                        isDefaultLauncher = context.isDefaultLauncher(),
+                        hasUsageAccess = hasUsageAccess(context),
+                        isUsageScreen = isUsageScreen(lowerCls),
+                        currentTime = now,
+                        allowSettingsUntilMs = allowSettingsUntilMs,
+                        suppressNoticeUntilMs = suppressNoticeUntilMs
+                    )
+                ) {
+                    revokeSettingsAllowance()
+                    return true
+                }
                 if (isUsageScreen(lowerCls) && hasUsageAccess(context)) {
                     revokeSettingsAllowance()
                     return true
@@ -1048,13 +1231,15 @@ class SettingsBlockerService : Service() {
                 return true
             }
 
+            val isPermissionControllerScreen = lowerPkg.contains("permissioncontroller")
             val isSettingsApp = pkg in blockedPackages ||
                     (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
                     lowerPkg.endsWith(".settings") ||
-                    lowerPkg.contains(".settings.")
+                    lowerPkg.contains(".settings.") ||
+                    isPermissionControllerScreen
 
             if (isSettingsApp) {
-                val isUsageAccess = isUsageScreen(lowerCls)
+                val isUsageAccess = isUsageScreen(lowerCls) || (isPermissionControllerScreen && hasUsageAccess(context))
 
                 val isStrictlyBlockedSettings = lowerCls.contains("managedefaultapp") ||
                         lowerCls.contains("defaultapp") ||
@@ -1077,7 +1262,7 @@ class SettingsBlockerService : Service() {
 
                 val isAppInfoScreen = lowerCls.contains("installedappdetails") ||
                         lowerCls.contains("appinfo") ||
-                        lowerCls.contains("subsettings") ||
+                        (lowerCls.contains("subsettings") && (lowerCls.contains("app") || lowerCls.contains("detail") || lowerCls.contains("manage"))) ||
                         lowerCls.contains("appdetails") ||
                         lowerCls.contains("manageapplications")
 
@@ -1123,6 +1308,9 @@ class SettingsBlockerService : Service() {
             }
 
             if (lowerPkg == "com.android.vending") {
+                if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(context)) {
+                    return true
+                }
                 if (lowerCls.contains("uninstall") || lowerCls.contains("appmanager")) {
                     return true
                 }
@@ -1139,21 +1327,20 @@ class SettingsBlockerService : Service() {
 
         @JvmStatic
         @JvmOverloads
-        fun blockSettingsExternal(context: Context, cls: String = "") {
+        fun blockSettingsExternal(context: Context, cls: String = "", pkg: String = "") {
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) return
             val now = System.currentTimeMillis()
-            if (now < allowSettingsUntilMs || now < suppressNoticeUntilMs) {
+            val lowerPkg = pkg.toLowerCase()
+            val isDefaultApp = isDefaultAppPicker(cls, pkg)
+            val isPlayStore = !app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(context) &&
+                    lowerPkg == "com.android.vending"
+            val canBypass = !isPlayStore && !(isDefaultApp && context.isDefaultLauncher())
+            if (canBypass && (now < allowSettingsUntilMs || now < suppressNoticeUntilMs)) {
                 return
             }
             collapseStatusBar(context)
-            dismissAndKillSettings(context)
+            dismissAndKillSettings(context, force = true)
 
-            val lowerCls = cls.toLowerCase()
-            val isDefaultApp = lowerCls.contains("role") ||
-                    lowerCls.contains("defaultapp") ||
-                    lowerCls.contains("defaulthome") ||
-                    lowerCls.contains("defaultlauncher") ||
-                    lowerCls.contains("homeapp")
             val noticeMessage = if (isDefaultApp) MSG_LAUNCHER_BLOCKED else "Something went wrong"
 
             try {

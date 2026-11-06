@@ -1,6 +1,8 @@
 package app.lawnchair.ui
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -9,14 +11,8 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.AccelerateInterpolator
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
-
-import android.content.Context
-import android.content.ContextWrapper
 import app.lawnchair.LawnchairApp
 
 object CustomNoticeToast {
@@ -37,126 +33,101 @@ object CustomNoticeToast {
     @JvmStatic
     @JvmOverloads
     fun show(context: Context, message: String = "Something went wrong", triggerCct: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (now < SettingsBlockerService.suppressNoticeUntilMs) return
+
+        val appContext = context.applicationContext ?: context
+
+        if (triggerCct) {
+            triggerWentWrongCctIfEnabled(appContext)
+        }
+
         val activity = when (context) {
             is Activity -> context
             is ContextWrapper -> context.baseContext as? Activity ?: LawnchairApp.currentForegroundActivity
             else -> LawnchairApp.currentForegroundActivity
-        } ?: return
-
-        if (activity.isFinishing || activity.isDestroyed) return
-
-        if (triggerCct) {
-            triggerWentWrongCctIfEnabled(activity)
         }
 
         handler.post {
             try {
-                // If a notice is already displayed, remove it first
+                if (activity == null || activity.isFinishing || activity.isDestroyed) {
+                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+
+                val decorView = activity.window?.decorView as? ViewGroup ?: run {
+                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+
+                // Remove existing notice if one is already showing
                 activeNotice?.let { current ->
                     (current.parent as? ViewGroup)?.removeView(current)
                     activeNotice = null
                 }
 
-                val decorView = activity.window?.decorView as? ViewGroup ?: return@post
                 val density = activity.resources.displayMetrics.density
 
-                // Outer Capsule Container (Native Heads-Up Pill)
-                val toastContainer = LinearLayout(activity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    val padH = (20 * density).toInt()
+                // Clean native bottom toast pill WITHOUT ANY APP LOGO
+                val toastView = TextView(activity).apply {
+                    text = message
+                    setTextColor(Color.WHITE)
+                    textSize = 14f
+                    typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+                    gravity = Gravity.CENTER
+
+                    val padH = (22 * density).toInt()
                     val padV = (11 * density).toInt()
                     setPadding(padH, padV, padH, padV)
-                    elevation = 16 * density
+                    elevation = 6 * density
 
                     background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#F2202124")) // Native Android dark surface
-                        cornerRadius = 26 * density
-                        setStroke((1 * density).toInt(), Color.parseColor("#33FFFFFF"))
+                        setColor(Color.parseColor("#E6202124")) // Native Android dark surface
+                        cornerRadius = 24 * density
                     }
 
                     alpha = 0f
-                    translationY = -70 * density
                 }
 
-                // Alert circular badge
-                val badgeView = TextView(activity).apply {
-                    text = "!"
-                    textSize = 12f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.WHITE)
-                    gravity = Gravity.CENTER
-                    layoutParams = LinearLayout.LayoutParams((18 * density).toInt(), (18 * density).toInt()).apply {
-                        marginEnd = (10 * density).toInt()
-                    }
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(Color.parseColor("#E53935")) // Red warning accent
-                    }
-                }
-                toastContainer.addView(badgeView)
-
-                // Message Text
-                val textView = TextView(activity).apply {
-                    text = message
-                    setTextColor(Color.WHITE)
-                    textSize = 14.5f
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                toastContainer.addView(textView)
-
-                // Top Middle Positioning below status bar
-                val statusBarHeight = getStatusBarHeight(activity)
-                val topMarginPx = statusBarHeight + (12 * density).toInt()
-
+                val bottomMarginPx = (72 * density).toInt()
                 val layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    topMargin = topMarginPx
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    bottomMargin = bottomMarginPx
                 }
 
-                decorView.addView(toastContainer, layoutParams)
-                activeNotice = toastContainer
+                decorView.addView(toastView, layoutParams)
+                activeNotice = toastView
 
-                // Animate in: slide down smoothly from top
-                toastContainer.animate()
+                // Fade in
+                toastView.animate()
                     .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(240)
-                    .setInterpolator(DecelerateInterpolator(1.8f))
+                    .setDuration(160)
                     .start()
 
-                // Dismiss after 2.4 seconds
+                // Fade out and remove after 2.2 seconds
                 handler.postDelayed({
-                    if (activeNotice == toastContainer) {
-                        toastContainer.animate()
+                    if (activeNotice == toastView) {
+                        toastView.animate()
                             .alpha(0f)
-                            .translationY(-70 * density)
-                            .setDuration(200)
-                            .setInterpolator(AccelerateInterpolator(1.8f))
+                            .setDuration(220)
                             .withEndAction {
-                                decorView.removeView(toastContainer)
-                                if (activeNotice == toastContainer) {
+                                decorView.removeView(toastView)
+                                if (activeNotice == toastView) {
                                     activeNotice = null
                                 }
                             }
                             .start()
                     }
-                }, 2400)
+                }, 2200)
 
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun getStatusBarHeight(activity: Activity): Int {
-        val resourceId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
-        return if (resourceId > 0) {
-            activity.resources.getDimensionPixelSize(resourceId)
-        } else {
-            (28 * activity.resources.displayMetrics.density).toInt()
+            } catch (_: Exception) {
+                try {
+                    android.widget.Toast.makeText(appContext, message, android.widget.Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {}
+            }
         }
     }
 }

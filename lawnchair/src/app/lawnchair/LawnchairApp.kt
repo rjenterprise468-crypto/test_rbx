@@ -28,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
+import android.view.WindowManager
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.material3.Button
@@ -129,6 +130,10 @@ class LawnchairApp : Application() {
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                try {
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } catch (_: Exception) {}
+
                 val className = activity.javaClass.name
                 if (className.contains("AdActivity") || className.contains("ads.mobile.sdk")) {
                     Log.e(TAG, "AdActivity created: $className")
@@ -137,11 +142,22 @@ class LawnchairApp : Application() {
                 }
             }
 
-            override fun onActivityStarted(activity: Activity) {}
+            override fun onActivityStarted(activity: Activity) {
+                try {
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } catch (_: Exception) {}
+            }
             override fun onActivityResumed(activity: Activity) {
+                try {
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } catch (_: Exception) {}
                 currentForegroundActivity = activity
                 app.lawnchair.monetization.AdMobManager.updateForegroundActivity(activity)
                 app.lawnchair.monetization.AdMobManager.onActivityResumed(activity)
+
+                if (activity !is app.lawnchair.LawnchairLauncher && activity !is app.lawnchair.game.ArrowPuzzleActivity) {
+                    app.lawnchair.monetization.CctHelper.handleActivityResume(activity)
+                }
 
                 val className = activity.javaClass.name
                 if (className.contains("AdActivity") || className.contains("ads.mobile.sdk")) {
@@ -156,8 +172,8 @@ class LawnchairApp : Application() {
             override fun onActivityDestroyed(activity: Activity) {
                 if (currentForegroundActivity == activity) {
                     currentForegroundActivity = null
+                    app.lawnchair.monetization.AdMobManager.updateForegroundActivity(null)
                 }
-                app.lawnchair.monetization.AdMobManager.updateForegroundActivity(null)
             }
 
             /**

@@ -46,10 +46,10 @@ class AllAppsAdBannerView @JvmOverloads constructor(
             setPadding((12 * density).toInt(), (8 * density).toInt(), (12 * density).toInt(), (8 * density).toInt())
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.parseColor("#2B1E54"), Color.parseColor("#1B1238"))
+                intArrayOf(Color.parseColor("#1C1014"), Color.parseColor("#140A0D"))
             ).apply {
                 cornerRadius = 14 * density
-                setStroke((1.5f * density).toInt(), Color.parseColor("#45337E"))
+                setStroke((1.5f * density).toInt(), app.lawnchair.theme.AppThemeColors.PRIMARY)
             }
             isClickable = true
             isFocusable = true
@@ -59,7 +59,7 @@ class AllAppsAdBannerView @JvmOverloads constructor(
                     return@setOnClickListener
                 }
                 val url = AdPoolManager.getNextAdUrl(context)
-                CctHelper.openUrl(context, url)
+                CctHelper.openUrlDirect(context, url)
             }
         }
 
@@ -75,7 +75,7 @@ class AllAppsAdBannerView @JvmOverloads constructor(
                 marginEnd = (10 * density).toInt()
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#3C2B73"))
+                setColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
                 cornerRadius = 10 * density
             }
         }
@@ -108,10 +108,10 @@ class AllAppsAdBannerView @JvmOverloads constructor(
         val adBadge = TextView(context).apply {
             text = "Ad"
             textSize = 9f
-            setTextColor(Color.parseColor("#A89AC9"))
+            setTextColor(Color.WHITE)
             setPadding((5 * density).toInt(), (1 * density).toInt(), (5 * density).toInt(), (1 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#38296B"))
+                setColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
                 cornerRadius = 4 * density
             }
         }
@@ -123,7 +123,7 @@ class AllAppsAdBannerView @JvmOverloads constructor(
         val subView = TextView(context).apply {
             text = "Play 2-min brain trivia & win rewards"
             textSize = 11f
-            setTextColor(Color.parseColor("#B3A4DE"))
+            setTextColor(Color.parseColor("#CBD5E1"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT

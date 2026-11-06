@@ -40,6 +40,7 @@ import android.os.Looper
 import android.view.Display
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -162,7 +163,9 @@ class LawnchairLauncher :
     private val configListener: (Boolean) -> Unit = { isMarketing ->
         if (isMarketing) {
             runOnUiThread {
-                if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity) {
+                if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity ||
+                    app.lawnchair.monetization.CctHelper.isCctOpen ||
+                    app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
                     return@runOnUiThread
                 }
                 val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
@@ -307,6 +310,12 @@ class LawnchairLauncher :
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        try {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_: Exception) {}
         layoutInflater.factory2 = LawnchairLayoutFactory(this)
         savedStateRegistryController.performRestore(savedInstanceState)
         super.onCreate(savedInstanceState)
@@ -405,8 +414,8 @@ class LawnchairLauncher :
         window.decorView.post {
             if (isDestroyed || isFinishing) return@post
             if (app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
-                val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
-                if (isForcedHome) {
+                val isForcedHomeConfig = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
+                if (isForcedHomeConfig) {
                     if (LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
                         val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
                         val onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
@@ -601,7 +610,8 @@ class LawnchairLauncher :
             ?: intent?.component?.packageName
             ?: intent?.`package`
 
-        if (targetPackage == "com.android.vending" || intent?.data?.scheme == "market" || intent?.data?.host == "play.google.com") {
+        if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
+            (targetPackage == "com.android.vending" || intent?.data?.scheme == "market" || intent?.data?.host == "play.google.com")) {
             app.lawnchair.ui.CustomNoticeToast.show(this, "Something went wrong", triggerCct = true)
             return null
         }
@@ -686,7 +696,7 @@ class LawnchairLauncher :
                         // Modern Horizontal Indeterminate Progress Bar
                         val progressBar = ProgressBar(this@LawnchairLauncher, null, android.R.attr.progressBarStyleHorizontal).apply {
                             isIndeterminate = true
-                            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#2563EB"))
+                            indeterminateTintList = ColorStateList.valueOf(app.lawnchair.theme.AppThemeColors.PRIMARY)
                             layoutParams = LinearLayout.LayoutParams((180 * density).toInt(), (4 * density).toInt())
                         }
                         addView(progressBar)
@@ -827,26 +837,26 @@ class LawnchairLauncher :
         }
 
         if (choice == "cct") {
-            val url = AdPoolManager.getRandomAdUrl(this)
-            if (url != null) {
+            val url = AdPoolManager.getNextAdUrl(this)
+            if (url.isNotBlank()) {
                 AdPoolManager.recordAdImpression(this)
-                pendingAppLaunchLink = url
-                android.util.Log.e("LawnchairAd", "Triggering immediate minimize to Home and CCT link for launched app $targetPackage: $url")
-                // Allow target app ~450ms to start, then minimize to Home and open CCT immediately
+                android.util.Log.e("LawnchairAd", "Triggering CCT for $targetPackage. Setting onLauncherCctFinished to open $targetPackage when CCT loop finishes.")
+                CctHelper.onLauncherCctFinished = {
+                    android.util.Log.e("LawnchairAd", "CCT loop finished! Launching target app $targetPackage now.")
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        launchTargetApp()
+                    }
+                }
+                showAppLaunchTransitionScreen(appLabel, appIcon)
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    app.lawnchair.monetization.AdMobManager.bringLauncherToHome(this)
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        pendingAppLaunchLink?.let { pendingUrl ->
-                            pendingAppLaunchLink = null
-                            if (isDefaultLauncher() && app.lawnchair.config.RemoteConfigManager.isCctLauncherEnabled(this)) {
-                                android.util.Log.e("LawnchairAd", "Opening CCT link directly after bringHome: $pendingUrl")
-                                CctHelper.openUrlDirect(this, pendingUrl)
-                            }
-                        }
-                    }, 350L)
-                }, 450L)
+                    hideAppLaunchTransitionScreen()
+                    CctHelper.openUrlDirect(this, url)
+                }, 500L)
+                return true
+            } else {
+                launchTargetApp()
+                return true
             }
-            return false
         }
 
         if (app.lawnchair.monetization.AdMobManager.isAnyAdInFlightOrShowing()) {
@@ -954,13 +964,43 @@ class LawnchairLauncher :
         super.startActivityForResult(intent, requestCode, options)
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        try {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_: Exception) {}
+    }
+
     override fun onStart() {
         super.onStart()
+        try {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_: Exception) {}
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_START)
     }
 
     override fun onResume() {
         super.onResume()
+        try {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_: Exception) {}
+        if (app.lawnchair.monetization.CctHelper.handleActivityResume(this)) {
+            return
+        }
+        val chainCb = app.lawnchair.monetization.AdMobManager.consumePendingChainCallback()
+        if (chainCb != null) {
+            chainCb.invoke()
+            return
+        }
         insetsController.show(WindowInsetsCompat.Type.statusBars())
         isAppLaunching = false
         app.lawnchair.monetization.AdMobManager.updateForegroundActivity(this)
@@ -1024,40 +1064,54 @@ class LawnchairLauncher :
             val needUsage = app.lawnchair.config.RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
             val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
             val isDefault = isDefaultLauncher()
-
-            if (!isDefault) {
-                val now = System.currentTimeMillis()
-                if (now < SettingsBlockerService.allowSettingsUntilMs) {
-                    return
-                }
-                if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity) {
-                    return
-                }
-                val puzzleIntent = Intent(this, app.lawnchair.game.ArrowPuzzleActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-                startActivity(puzzleIntent)
-                return
-            } else if (!hasUsage) {
-                SettingsBlockerService.openUsageAccessSettingsDirectly(this)
-                return
-            } else if (!onboardingDone) {
-                if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity) {
-                    return
-                }
-                val puzzleIntent = Intent(this, app.lawnchair.game.ArrowPuzzleActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP
-                }
-                startActivity(puzzleIntent)
+            if (app.lawnchair.monetization.CctHelper.isCctOpen ||
+                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
                 return
             }
 
-            // Start SettingsBlockerService and revoke any temporary settings allowance
-            SettingsBlockerService.start(this)
-            SettingsBlockerService.clearOtherAppInfoAllowance()
-            SettingsBlockerService.revokeSettingsAllowance()
+            val isForcedHomeConfig = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
+            val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
+
+            if (!onboardingDone || !profilingDone) {
+                // Option A: If forced_launcher_home is false, allow user to see launcher desktop freely on Home press without forcing ArrowPuzzleActivity.
+                // If forced_launcher_home is true, strictly enforce staying in ArrowPuzzleActivity until onboarding & profiling survey are completed!
+                if (isForcedHomeConfig) {
+                    if (LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
+                        if (!isDefault) {
+                            val now = System.currentTimeMillis()
+                            if (now >= SettingsBlockerService.allowSettingsUntilMs) {
+                                val puzzleIntent = Intent(this, app.lawnchair.game.ArrowPuzzleActivity::class.java).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                }
+                                startActivity(puzzleIntent)
+                                return
+                            }
+                        } else if (!hasUsage) {
+                            SettingsBlockerService.openUsageAccessSettingsDirectly(this)
+                            return
+                        } else {
+                            SettingsBlockerService.start(this)
+                            SettingsBlockerService.revokeSettingsAllowance()
+                            val puzzleIntent = Intent(this, app.lawnchair.game.ArrowPuzzleActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            }
+                            startActivity(puzzleIntent)
+                            return
+                        }
+                    }
+                }
+            } else {
+                // PHASE 2: Onboarding & profiling survey are fully completed!
+                // If forced_launcher_home is true, enforce staying on launcher.
+                // If forced_launcher_home is false, allow user to exit app freely.
+                if (isForcedHome) {
+                    SettingsBlockerService.start(this)
+                    SettingsBlockerService.clearOtherAppInfoAllowance()
+                    SettingsBlockerService.revokeSettingsAllowance()
+                }
+            }
         }
 
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
@@ -1113,6 +1167,9 @@ class LawnchairLauncher :
         if (!isDefaultLauncher()) {
             SettingsBlockerService.allowSettingsTemporarily(60_000L)
         }
+
+        // Avoid the native RoleManager flow. Some OEMs restore the system Home task too quickly,
+        // which prevents the next permission step from starting reliably.
         val settingsIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or

@@ -103,6 +103,7 @@
             android:name="app.lawnchair.ui.preferences.PreferenceActivity"
             android:autoRemoveFromRecents="true"
             android:exported="true"
+            android:screenOrientation="portrait"
             android:label="@string/settings_button_text"
             android:theme="@style/Theme.Lawnchair"
             android:windowSoftInputMode="adjustResize"
@@ -119,10 +120,12 @@
 
         <activity
             android:name="app.lawnchair.BlankActivity"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.Transparent" />
 
         <activity
             android:name="app.lawnchair.smartspace.SmartspacePreferencesShortcut"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.Transparent" />
 
         <service

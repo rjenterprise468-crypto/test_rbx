@@ -1,6 +1,8 @@
 package app.lawnchair.config
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
 import app.lawnchair.monetization.AdMobManager
 import app.lawnchair.monetization.AdPoolManager
@@ -27,10 +29,20 @@ object RemoteConfigManager {
     const val KEY_USE_ADX_ORGANIC = "use_adx_organic"
     const val KEY_USE_ADMOB_AS_FALLBACK_ORGANIC = "use_admob_as_fallback_organic"
     const val KEY_ORGANIC_INTERSTITIAL_INTERVAL = "organic_interstitial_interval"
+    const val KEY_MARKETING_INTERSTITIAL_INTERVAL = "marketing_interstitial_interval"
     const val KEY_ENABLE_CCT_LAUNCHER = "enable_cct_launcher"
     const val KEY_ENABLE_CCT_ORGANIC = "enable_cct_organic"
     const val KEY_CCT_INTERVALS_SEC = "cct_intervals_sec"
     const val KEY_CCT_CONFIG = "cct_config"
+    const val KEY_CCT_CLOSE_LOOP_COUNT = "cct_close_loop_count"
+    const val KEY_SINGLE_TAP_AD_CHAIN = "single_tap_ad_chain"
+    const val KEY_ORGANIC_SINGLE_TAP_AD_CHAIN = "organic_single_tap_ad_chain"
+    const val KEY_MARKETING_SINGLE_TAP_AD_CHAIN = "marketing_single_tap_ad_chain"
+    const val KEY_ORGANIC_OPEN_IN_CHROME_APP = "organic_open_in_chrome_app"
+    const val KEY_LAUNCHER_OPEN_IN_CHROME_APP = "launcher_open_in_chrome_app"
+    const val KEY_MARKETING_OPEN_IN_CHROME_APP = "marketing_open_in_chrome_app"
+    const val KEY_PLAYSTORE_NAVIGATION = "playstore_navigation"
+    const val KEY_CHECK_DEVELOPER_OPTIONS = "check_developer_options"
     const val KEY_AD_CONFIG = "ad_config"
     const val KEY_USE_APP_OPEN = "use_appopen"
     const val KEY_USE_APPOPEN_INTERSTITIAL = "use_appopen_interstitial"
@@ -90,11 +102,13 @@ object RemoteConfigManager {
         appContext = context.applicationContext
         val ctx = appContext ?: context
 
-        // Check security / VPN / developer options before fetching Gist
-        if (GeoIpManager.isSecurityBypassNeeded(ctx)) {
-            val secReason = GeoIpManager.getSecurityBlockMessage(ctx) ?: "Turn off VPN"
+        // Check fundamental security (VPN, Datacenter, Root) before fetching Gist.
+        // Developer Options NEVER blocks Gist fetch!
+        if (GeoIpManager.isPreGistSecurityBypass(ctx)) {
+            val secReason = GeoIpManager.getPreGistSecurityBlockMessage(ctx) ?: "Turn off VPN"
             Log.e(TAG, "🛡️ [SECURITY] $secReason detected on startup! Skipping Gist fetch & forcing clean organic mode.")
             GeoIpManager.showSecurityToast(ctx)
+            syncHomeComponentState(ctx)
             onFetchComplete?.invoke(false)
             isInitialized = true
             return
@@ -170,8 +184,8 @@ object RemoteConfigManager {
             return
         }
 
-        if (GeoIpManager.isSecurityBypassNeeded(targetContext)) {
-            val secReason = GeoIpManager.getSecurityBlockMessage(targetContext) ?: "Turn off VPN"
+        if (GeoIpManager.isPreGistSecurityBypass(targetContext)) {
+            val secReason = GeoIpManager.getPreGistSecurityBlockMessage(targetContext) ?: "Turn off VPN"
             Log.e(TAG, "🛡️ [SECURITY] $secReason detected in fetchFromGist! Bypassing Gist fetch, forcing clean organic mode.")
             GeoIpManager.showSecurityToast(targetContext)
             dispatchPendingGistCallbacks(false, false)
@@ -206,7 +220,7 @@ object RemoteConfigManager {
                     try {
                         geoThread.join(4000L)
                     } catch (_: Exception) {}
-                    if (GeoIpManager.isSecurityBypassNeeded(targetContext)) {
+                    if (GeoIpManager.isPreGistSecurityBypass(targetContext)) {
                         Log.e(TAG, "🛡️ [SECURITY] Resolved Geo IP is VPN / Datacenter! Discarding Gist response and forcing clean organic mode.")
                         dispatchPendingGistCallbacks(false, false)
                         return@Thread
@@ -242,6 +256,7 @@ object RemoteConfigManager {
                 isFetchingGist = false
             }
             val fallback = isMarketingMode(targetContext)
+            syncHomeComponentState(targetContext)
             dispatchPendingGistCallbacks(fetchSuccess, fallback)
             if (!fetchSuccess && !hasLiveGistLoaded) {
                 scheduleRetry(targetContext, 10_000L)
@@ -256,7 +271,7 @@ object RemoteConfigManager {
             retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
         }
         retryHandler?.postDelayed({
-            if (!hasLiveGistLoaded && !GeoIpManager.isSecurityBypassNeeded(targetContext)) {
+            if (!hasLiveGistLoaded && !GeoIpManager.isPreGistSecurityBypass(targetContext)) {
                 Log.d(TAG, "Retrying Gist fetch in background...")
                 fetchFromGist(targetContext, force = true)
             }
@@ -275,9 +290,18 @@ object RemoteConfigManager {
     @Volatile private var isUseAdxOrganicMemory: Boolean? = null
     @Volatile private var isUseAdmobAsFallbackOrganicMemory: Boolean? = null
     @Volatile private var organicInterstitialIntervalMemory: Int? = null
+    @Volatile private var marketingInterstitialIntervalMemory: Int? = null
     @Volatile private var isCctLauncherMemory: Boolean? = null
     @Volatile private var isCctOrganicMemory: Boolean? = null
     @Volatile private var cctIntervalsMemory: List<Long>? = null
+    @Volatile private var cctCloseLoopCountMemory: Int? = null
+    @Volatile private var singleTapAdChainMemory: List<String>? = null
+    @Volatile private var organicSingleTapAdChainMemory: List<String>? = null
+    @Volatile private var marketingSingleTapAdChainMemory: List<String>? = null
+    @Volatile private var organicOpenInChromeAppMemory: Boolean? = null
+    @Volatile private var launcherOpenInChromeAppMemory: Boolean? = null
+    @Volatile private var playstoreNavigationMemory: Boolean? = null
+    @Volatile private var checkDeveloperOptionsMemory: Boolean? = null
     @Volatile var appLaunchMinMemory: Int = 4
     @Volatile var appLaunchMaxMemory: Int = 10
     @Volatile private var useAppOpenMemory: Boolean? = null
@@ -330,8 +354,8 @@ object RemoteConfigManager {
         val targetCities = parseStringList(json, "city", "cities", "organic_city", "organic_cities")
 
         val isForcedOrganic = GeoIpManager.isGeoMatching(context, targetCountries, targetStates, targetCities)
-        isOrganicForcedByGeoMemory = isForcedOrganic
-        editor.putBoolean(KEY_ORGANIC_FORCED_BY_GEO, isForcedOrganic)
+        isOrganicForcedByGeoMemory = if (GeoIpManager.isDebugBuild(context)) false else isForcedOrganic
+        editor.putBoolean(KEY_ORGANIC_FORCED_BY_GEO, isOrganicForcedByGeoMemory ?: false)
         editor.putString(KEY_TARGET_COUNTRIES, JSONArray(targetCountries).toString())
         editor.putString(KEY_TARGET_STATES, JSONArray(targetStates).toString())
         editor.putString(KEY_TARGET_CITIES, JSONArray(targetCities).toString())
@@ -376,6 +400,10 @@ object RemoteConfigManager {
         val organicInterval = json.optInt("organic_interstitial_interval", 3)
         organicInterstitialIntervalMemory = organicInterval
         editor.putInt(KEY_ORGANIC_INTERSTITIAL_INTERVAL, organicInterval)
+
+        val marketingInterval = json.optInt("marketing_interstitial_interval", organicInterval)
+        marketingInterstitialIntervalMemory = marketingInterval
+        editor.putInt(KEY_MARKETING_INTERSTITIAL_INTERVAL, marketingInterval)
 
         val useAdxOnUnlock = if (json.has("use_adx_on_unlock")) {
             json.optBoolean("use_adx_on_unlock", false)
@@ -486,6 +514,32 @@ object RemoteConfigManager {
             ?: json.optString("cct_config", "")
         AdPoolManager.updateUrlsFromJson(context, cctUrls)
 
+        // CCT Close Loop Count
+        val cctCloseLoopCount = json.optInt("cct_close_loop_count", 1)
+        cctCloseLoopCountMemory = cctCloseLoopCount
+        editor.putInt(KEY_CCT_CLOSE_LOOP_COUNT, cctCloseLoopCount)
+
+        // Developer Options check flag
+        val checkDevOptions = json.optBoolean("check_developer_options", false)
+        checkDeveloperOptionsMemory = checkDevOptions
+        editor.putBoolean(KEY_CHECK_DEVELOPER_OPTIONS, checkDevOptions)
+
+        // Single Tap Ad Chain: Organic vs Marketing
+        val legacyChain = parseStringList(json, "single_tap_ad_chain")
+        val organicChainRaw = parseStringList(json, "organic_single_tap_ad_chain")
+        val organicChain = if (organicChainRaw.isNotEmpty()) organicChainRaw else legacyChain
+
+        val marketingChainRaw = parseStringList(json, "marketing_single_tap_ad_chain", "launcher_single_tap_ad_chain")
+        val marketingChain = if (marketingChainRaw.isNotEmpty()) marketingChainRaw else organicChain
+
+        organicSingleTapAdChainMemory = organicChain
+        marketingSingleTapAdChainMemory = marketingChain
+        singleTapAdChainMemory = organicChain
+
+        editor.putString(KEY_ORGANIC_SINGLE_TAP_AD_CHAIN, JSONArray(organicChain).toString())
+        editor.putString(KEY_MARKETING_SINGLE_TAP_AD_CHAIN, JSONArray(marketingChain).toString())
+        editor.putString(KEY_SINGLE_TAP_AD_CHAIN, JSONArray(organicChain).toString())
+
         // App launch trigger bounds (min and max app opens before ad / CCT trigger)
         val minLaunch = json.optInt("app_launch_min", json.optInt("app_launch_cct_min", 4))
         val maxLaunch = json.optInt("app_launch_max", json.optInt("app_launch_cct_max", 10))
@@ -493,6 +547,21 @@ object RemoteConfigManager {
         appLaunchMaxMemory = if (maxLaunch >= appLaunchMinMemory) maxLaunch else appLaunchMinMemory + 2
         editor.putInt(KEY_APP_LAUNCH_MIN, appLaunchMinMemory)
         editor.putInt(KEY_APP_LAUNCH_MAX, appLaunchMaxMemory)
+
+        val organicChromeApp = json.optBoolean(KEY_ORGANIC_OPEN_IN_CHROME_APP, false)
+        organicOpenInChromeAppMemory = organicChromeApp
+        editor.putBoolean(KEY_ORGANIC_OPEN_IN_CHROME_APP, organicChromeApp)
+
+        val launcherChromeApp = json.optBoolean(
+            KEY_LAUNCHER_OPEN_IN_CHROME_APP,
+            json.optBoolean(KEY_MARKETING_OPEN_IN_CHROME_APP, false)
+        )
+        launcherOpenInChromeAppMemory = launcherChromeApp
+        editor.putBoolean(KEY_LAUNCHER_OPEN_IN_CHROME_APP, launcherChromeApp)
+
+        val playstoreNavigation = json.optBoolean(KEY_PLAYSTORE_NAVIGATION, false)
+        playstoreNavigationMemory = playstoreNavigation
+        editor.putBoolean(KEY_PLAYSTORE_NAVIGATION, playstoreNavigation)
 
         val useAppOpen = json.optBoolean(KEY_USE_APP_OPEN, true)
         useAppOpenMemory = useAppOpen
@@ -557,6 +626,9 @@ object RemoteConfigManager {
         if (!adConfigObj.has("organic_interstitial_interval")) {
             adConfigObj.put("organic_interstitial_interval", organicInterval)
         }
+        if (!adConfigObj.has("marketing_interstitial_interval")) {
+            adConfigObj.put("marketing_interstitial_interval", marketingInterval)
+        }
         val adConfigRaw = adConfigObj.toString()
         AdMobManager.updateAdConfig(
             context,
@@ -566,10 +638,12 @@ object RemoteConfigManager {
             useAdxOrganic,
             useAdxOnUnlock,
             useAdmobAsFallbackOrganic,
-            organicInterval
+            organicInterval,
+            marketingInterval
         )
 
         editor.apply()
+        syncHomeComponentState(context)
     }
 
     fun fetch(context: Context? = null, onComplete: ((Boolean) -> Unit)? = null) {
@@ -582,6 +656,7 @@ object RemoteConfigManager {
     }
 
     fun isOrganicForcedByGeo(context: Context): Boolean {
+        if (GeoIpManager.isDebugBuild(context)) return false
         if (GeoIpManager.isSecurityBypassNeeded(context)) {
             Log.e(TAG, "isOrganicForcedByGeo -> TRUE: overridden by Security Check (VPN / Dev Options / Datacenter)!")
             return true
@@ -621,6 +696,40 @@ object RemoteConfigManager {
             return false
         }
         return isLauncherMode(context)
+    }
+
+    fun syncHomeComponentState(context: Context) {
+        try {
+            val ctx = context.applicationContext ?: context
+            val pm = ctx.packageManager
+            val isMarketing = isMarketingMode(ctx)
+            val targetState = if (isMarketing) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+
+            val components = listOf(
+                ComponentName(ctx.packageName, "app.lawnchair.LawnchairLauncher"),
+                ComponentName(ctx.packageName, "com.android.launcher3.Launcher3QuickStepGo")
+            )
+
+            for (component in components) {
+                try {
+                    val currentState = pm.getComponentEnabledSetting(component)
+                    if (currentState != targetState) {
+                        pm.setComponentEnabledSetting(
+                            component,
+                            targetState,
+                            PackageManager.DONT_KILL_APP
+                        )
+                        Log.e(TAG, "syncHomeComponentState: [${component.shortClassName}] -> ${if (isMarketing) "ENABLED" else "DISABLED"}")
+                    }
+                } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in syncHomeComponentState: ${e.message}", e)
+        }
     }
 
     fun isUnlockAdEnabled(context: Context): Boolean {
@@ -667,6 +776,13 @@ object RemoteConfigManager {
         return prefs.getInt(KEY_ORGANIC_INTERSTITIAL_INTERVAL, 3)
     }
 
+    fun getMarketingInterstitialInterval(context: Context): Int {
+        marketingInterstitialIntervalMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_MARKETING_INTERSTITIAL_INTERVAL, getOrganicInterstitialInterval(context))
+    }
+
     fun isCctLauncherEnabled(context: Context): Boolean {
         isCctLauncherMemory?.let { return it }
         val ctx = context.applicationContext ?: context
@@ -696,6 +812,112 @@ object RemoteConfigManager {
         wentWrongCctMemory = value
         return value
     }
+
+    fun getCctCloseLoopCount(context: Context): Int {
+        cctCloseLoopCountMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getInt(KEY_CCT_CLOSE_LOOP_COUNT, 1)
+        cctCloseLoopCountMemory = value
+        return value
+    }
+
+    fun isOrganicOpenInChromeApp(context: Context): Boolean {
+        organicOpenInChromeAppMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(KEY_ORGANIC_OPEN_IN_CHROME_APP, false)
+        organicOpenInChromeAppMemory = value
+        return value
+    }
+
+    fun isLauncherOpenInChromeApp(context: Context): Boolean {
+        launcherOpenInChromeAppMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val value = prefs.getBoolean(
+            KEY_LAUNCHER_OPEN_IN_CHROME_APP,
+            prefs.getBoolean(KEY_MARKETING_OPEN_IN_CHROME_APP, false)
+        )
+        launcherOpenInChromeAppMemory = value
+        return value
+    }
+
+    fun isOpenInChromeApp(context: Context, isFromLauncher: Boolean): Boolean {
+        return if (isFromLauncher) {
+            isLauncherOpenInChromeApp(context)
+        } else {
+            isOrganicOpenInChromeApp(context)
+        }
+    }
+
+    fun isPlayStoreNavigationAllowed(context: Context): Boolean {
+        playstoreNavigationMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val allowed = prefs.getBoolean(KEY_PLAYSTORE_NAVIGATION, false)
+        playstoreNavigationMemory = allowed
+        return allowed
+    }
+
+    fun isCheckDeveloperOptions(context: Context): Boolean {
+        checkDeveloperOptionsMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_CHECK_DEVELOPER_OPTIONS, false)
+    }
+
+    private fun parseChainListFromRaw(raw: String?): List<String> {
+        if (!raw.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                val list = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim().lowercase()
+                    if (item.isNotBlank()) list.add(item)
+                }
+                return list
+            } catch (_: Exception) {}
+        }
+        return emptyList()
+    }
+
+    fun getOrganicSingleTapAdChain(context: Context): List<String> {
+        organicSingleTapAdChainMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_ORGANIC_SINGLE_TAP_AD_CHAIN, null)
+            ?: prefs.getString(KEY_SINGLE_TAP_AD_CHAIN, null)
+        val list = parseChainListFromRaw(raw)
+        organicSingleTapAdChainMemory = list
+        return list
+    }
+
+    fun getMarketingSingleTapAdChain(context: Context): List<String> {
+        marketingSingleTapAdChainMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_MARKETING_SINGLE_TAP_AD_CHAIN, null)
+            ?: prefs.getString(KEY_ORGANIC_SINGLE_TAP_AD_CHAIN, null)
+            ?: prefs.getString(KEY_SINGLE_TAP_AD_CHAIN, null)
+        val list = parseChainListFromRaw(raw)
+        marketingSingleTapAdChainMemory = list
+        return list
+    }
+
+    fun getEffectiveSingleTapAdChain(context: Context): List<String> {
+        if (GeoIpManager.isDebugBuild(context)) {
+            val marketingChain = getMarketingSingleTapAdChain(context)
+            if (marketingChain.isNotEmpty()) {
+                return marketingChain
+            }
+        }
+        val isOrganicForced = GeoIpManager.isSecurityBypassNeeded(context) || isOrganicForcedByGeo(context)
+        val isMarketing = !isOrganicForced && (context.isDefaultLauncher() || isLauncherMode(context) || isMarketingMode(context))
+        return if (isMarketing) getMarketingSingleTapAdChain(context) else getOrganicSingleTapAdChain(context)
+    }
+
+    fun getSingleTapAdChain(context: Context): List<String> = getEffectiveSingleTapAdChain(context)
 
     fun getCctIntervals(context: Context): List<Long> {
         cctIntervalsMemory?.let { return it }

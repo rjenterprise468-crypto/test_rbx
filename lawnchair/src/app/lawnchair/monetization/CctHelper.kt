@@ -1,5 +1,6 @@
 package app.lawnchair.monetization
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -20,6 +21,22 @@ object CctHelper {
     private var isWarmingUp = false
     private var pendingPrefetchUrl: String? = null
 
+    @Volatile var isCctOpen: Boolean = false
+    @Volatile var isLauncherCct: Boolean = false
+    @Volatile var currentCctLoopCount: Int = 0
+    @Volatile private var lastCctOpenTime: Long = 0L
+    @Volatile private var lastResumeHandledTime: Long = 0L
+    @Volatile var onLauncherCctFinished: (() -> Unit)? = null
+
+    fun notifyLauncherCctFinished() {
+        val callback = onLauncherCctFinished
+        onLauncherCctFinished = null
+        if (callback != null) {
+            android.util.Log.e(TAG, "notifyLauncherCctFinished: Invoking callback to open target app!")
+            callback.invoke()
+        }
+    }
+
     private val connection = object : CustomTabsServiceConnection() {
         override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
             customTabsClient = client
@@ -28,8 +45,8 @@ object CctHelper {
             isWarmingUp = false
             android.util.Log.e(TAG, "Chrome CustomTabsService CONNECTED! warmup(0L)=$warmed")
 
-            // Pre-fetch primary ad URL dynamically
-            val targetUrl = pendingPrefetchUrl ?: AdPoolManager.getRandomAdUrl()
+            // Pre-fetch primary ad URL dynamically without advancing index
+            val targetUrl = pendingPrefetchUrl ?: AdPoolManager.getCurrentAdUrl()
             if (targetUrl.isNotBlank()) {
                 try {
                     val prewarmed = customTabsSession?.mayLaunchUrl(
@@ -64,7 +81,7 @@ object CctHelper {
         val session = customTabsSession
         if (session != null) {
             // Already connected: execute mayLaunchUrl directly on existing session
-            val urlToPreload = prefetchUrl ?: AdPoolManager.getRandomAdUrl(context)
+            val urlToPreload = prefetchUrl ?: AdPoolManager.getCurrentAdUrl(context)
             if (urlToPreload.isNotBlank()) {
                 try {
                     val prewarmed = session.mayLaunchUrl(Uri.parse(urlToPreload), null, null)
@@ -114,7 +131,7 @@ object CctHelper {
         }
         val opened = tryOpenWithCct(context, url)
         if (opened) {
-            val nextUrl = AdPoolManager.getRandomAdUrl(context)
+            val nextUrl = AdPoolManager.getCurrentAdUrl(context)
             if (nextUrl.isNotBlank() && nextUrl != url) {
                 prefetchUrl(context, nextUrl)
             }
@@ -151,7 +168,7 @@ object CctHelper {
             return false
         }
         android.util.Log.e("CctHelper", "openCctFallback: Launching CCT URL ($url) for isOrganic=$isOrganic")
-        return tryOpenWithCct(context, url)
+        return tryOpenWithCct(context, url, isFromLauncher = !isOrganic)
     }
 
     /**
@@ -169,10 +186,11 @@ object CctHelper {
             android.util.Log.d("CctHelper", "openWentWrongCct: No CCT URLs configured.")
             return false
         }
-        android.util.Log.e("CctHelper", "openWentWrongCct: Launching index-wise CCT: $url")
-        val opened = tryOpenWithCct(context, url)
+        val isLauncher = app.lawnchair.config.RemoteConfigManager.isLauncherMode(context)
+        android.util.Log.e("CctHelper", "openWentWrongCct: Launching index-wise CCT: $url (isLauncher=$isLauncher)")
+        val opened = tryOpenWithCct(context, url, isFromLauncher = isLauncher)
         if (!opened) {
-            tryOpenWithFallback(context, url)
+            tryOpenWithFallback(context, url, isFromLauncher = isLauncher)
         }
         return opened
     }
@@ -185,30 +203,81 @@ object CctHelper {
     fun openUrlDirect(context: Context, url: String?) {
         if (url.isNullOrBlank()) {
             android.util.Log.e("CctHelper", "openUrlDirect: URL is empty, skipping.")
+            notifyLauncherCctFinished()
             return
         }
         if (!app.lawnchair.config.RemoteConfigManager.isCctLauncherEnabled(context)) {
             android.util.Log.e("CctHelper", "openUrlDirect: BLOCKED because enable_cct_launcher is false.")
+            notifyLauncherCctFinished()
             return
         }
         android.util.Log.e("CctHelper", "openUrlDirect: Opening CCT for $url")
-        val opened = tryOpenWithCct(context, url)
+        val opened = tryOpenWithCct(context, url, isFromLauncher = true)
         if (opened) {
-            val nextUrl = AdPoolManager.getRandomAdUrl(context)
+            val nextUrl = AdPoolManager.getCurrentAdUrl(context)
             if (nextUrl.isNotBlank() && nextUrl != url) {
                 prefetchUrl(context, nextUrl)
             }
         } else {
-            val alternateUrl = AdPoolManager.getAdPool(context).firstOrNull { it != url }
-            if (!alternateUrl.isNullOrBlank()) {
-                android.util.Log.e("LawnchairAd", "openUrlDirect CCT failed for $url, trying alternate: $alternateUrl")
-                tryOpenWithFallback(context, alternateUrl)
+            android.util.Log.e("LawnchairAd", "openUrlDirect CCT failed for $url, trying fallback browser")
+            val fallbackOpened = tryOpenWithFallback(context, url, isFromLauncher = true)
+            if (!fallbackOpened) {
+                notifyLauncherCctFinished()
             }
         }
     }
 
-    private fun tryOpenWithCct(context: Context, url: String): Boolean {
+    fun openAffiliateUrl(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
+        if (url.isBlank()) return false
+        val fromLauncher = isFromLauncher || (context !is app.lawnchair.game.ArrowPuzzleActivity && app.lawnchair.config.RemoteConfigManager.isLauncherMode(context))
+        var opened = tryOpenWithCct(context, url, isFromLauncher = fromLauncher)
+        if (!opened) {
+            opened = tryOpenWithFallback(context, url, isFromLauncher = fromLauncher)
+        }
+        return opened
+    }
+
+    fun tryOpenWithChromeApp(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
         return try {
+            val uri = Uri.parse(url)
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            val chromePackages = listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.google.android.apps.chrome")
+            val chromePackage = chromePackages.firstOrNull { pkg ->
+                try {
+                    context.packageManager.getPackageInfo(pkg, 0)
+                    true
+                } catch (_: Exception) { false }
+            }
+
+            if (chromePackage != null) {
+                intent.setPackage(chromePackage)
+                isCctOpen = true
+                isLauncherCct = isFromLauncher
+                lastCctOpenTime = System.currentTimeMillis()
+                context.startActivity(intent)
+                android.util.Log.e(TAG, "tryOpenWithChromeApp: Successfully launched Chrome App with $chromePackage ($url, isLauncher=$isFromLauncher)")
+                true
+            } else {
+                android.util.Log.e(TAG, "tryOpenWithChromeApp: Chrome package not found, falling back to default browser")
+                tryOpenWithFallback(context, url, isFromLauncher)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "tryOpenWithChromeApp failed for $url", e)
+            tryOpenWithFallback(context, url, isFromLauncher)
+        }
+    }
+
+    fun tryOpenWithCct(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
+        if (app.lawnchair.config.RemoteConfigManager.isOpenInChromeApp(context, isFromLauncher)) {
+            android.util.Log.e(TAG, "tryOpenWithCct: isOpenInChromeApp is TRUE (isLauncher=$isFromLauncher). Opening directly in Chrome App!")
+            return tryOpenWithChromeApp(context, url, isFromLauncher)
+        }
+
+        return try {
+            val uri = Uri.parse(url)
             val toolbarColor = app.lawnchair.theme.AppThemeColors.PRIMARY
 
             val colorParams = CustomTabColorSchemeParams.Builder()
@@ -239,19 +308,133 @@ object CctHelper {
                 customTabsIntent.intent.setPackage(chromePackage)
             }
 
-            customTabsIntent.launchUrl(context, Uri.parse(url))
+            isCctOpen = true
+            isLauncherCct = isFromLauncher
+            lastCctOpenTime = System.currentTimeMillis()
+            customTabsIntent.launchUrl(context, uri)
+            android.util.Log.e(TAG, "tryOpenWithCct: Successfully opened CCT ($url, isLauncher=$isFromLauncher)")
             true
         } catch (_: Exception) {
+            isCctOpen = false
             false
         }
     }
 
-    private fun tryOpenWithFallback(context: Context, url: String) {
-        try {
+    fun tryOpenWithFallback(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
+        return try {
             val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            isCctOpen = true
+            isLauncherCct = isFromLauncher
+            lastCctOpenTime = System.currentTimeMillis()
             context.startActivity(fallbackIntent)
-        } catch (_: Exception) {}
+            android.util.Log.e(TAG, "tryOpenWithFallback: Opened fallback browser ($url, isLauncher=$isFromLauncher)")
+            true
+        } catch (_: Exception) {
+            isCctOpen = false
+            false
+        }
+    }
+
+    /**
+     * Handles CCT close / dismiss on Activity onResume().
+     * In-app links: SINGLE-TIME only. User returns to app immediately on close.
+     * Launcher CCT: If "cct_close_loop_count" is set (e.g. 5) and close count < 5:
+     *   Re-triggers the next CCT URL index-wise immediately without returning to launcher.
+     * When count reaches "cct_close_loop_count":
+     *   Resets counter, clears isCctOpen, and allows user to return to the launcher.
+     */
+    fun handleActivityResume(activity: Activity): Boolean {
+        if (!isCctOpen) return false
+
+        val now = System.currentTimeMillis()
+
+        // IN-APP CCT (or ArrowPuzzleActivity): single time ONLY! Do NOT loop!
+        if (activity is app.lawnchair.game.ArrowPuzzleActivity || !isLauncherCct) {
+            android.util.Log.e(TAG, "handleActivityResume: In-app CCT closed, single-time flow. Returning directly to app.")
+            isCctOpen = false
+            isLauncherCct = false
+            currentCctLoopCount = 0
+            return false
+        }
+
+        if (now - lastCctOpenTime < 1500L) {
+            android.util.Log.e(TAG, "handleActivityResume: Ignored premature resume within 1.5s of opening CCT (${now - lastCctOpenTime}ms). CCT is still active.")
+            return true
+        }
+
+        // LAUNCHER CCT: Apply cct_close_loop_count loop logic
+        // Debounce rapid duplicate calls from multi-lifecycle callbacks within 400ms
+        if (now - lastResumeHandledTime < 400L) {
+            return true
+        }
+        lastResumeHandledTime = now
+
+        // Session timeout safeguard: if CCT was opened > 5 mins ago, reset loop
+        if (now - lastCctOpenTime > 5 * 60 * 1000L) {
+            android.util.Log.d(TAG, "handleActivityResume: Launcher CCT session expired (>5m), resetting loop.")
+            isCctOpen = false
+            isLauncherCct = false
+            currentCctLoopCount = 0
+            notifyLauncherCctFinished()
+            return false
+        }
+
+        // Opening transition safeguard: ignore resumes within 1200ms of launching CCT so user can view the page
+        if (now - lastCctOpenTime < 1200L) {
+            android.util.Log.d(TAG, "handleActivityResume: Ignored resume within 1200ms of CCT launch (opening transition in progress).")
+            return true
+        }
+
+        val maxLoop = app.lawnchair.config.RemoteConfigManager.getCctCloseLoopCount(activity)
+        if (maxLoop <= 1) {
+            // No loop configured (or <= 1): first close finishes session, return to launcher
+            android.util.Log.d(TAG, "handleActivityResume: Launcher CCT maxLoop <= 1 ($maxLoop), returning to launcher.")
+            isCctOpen = false
+            isLauncherCct = false
+            currentCctLoopCount = 0
+            notifyLauncherCctFinished()
+            return false
+        }
+
+        currentCctLoopCount++
+        android.util.Log.e(TAG, "handleActivityResume: Launcher CCT close intercepted! count=$currentCctLoopCount / maxLoop=$maxLoop")
+
+        if (currentCctLoopCount < maxLoop) {
+            // Target not reached yet: DO NOT return to launcher!
+            // Immediately trigger next URL index-wise from ad pool
+            val nextUrl = AdPoolManager.getNextAdUrl(activity)
+            if (nextUrl.isNotBlank()) {
+                android.util.Log.e(TAG, "handleActivityResume: Re-triggering next launcher CCT index-wise ($currentCctLoopCount/$maxLoop): $nextUrl")
+                activity.window?.decorView?.post {
+                    val opened = tryOpenWithCct(activity, nextUrl, isFromLauncher = true)
+                    if (!opened) {
+                        tryOpenWithFallback(activity, nextUrl, isFromLauncher = true)
+                    }
+                } ?: run {
+                    val opened = tryOpenWithCct(activity, nextUrl, isFromLauncher = true)
+                    if (!opened) {
+                        tryOpenWithFallback(activity, nextUrl, isFromLauncher = true)
+                    }
+                }
+                return true
+            } else {
+                android.util.Log.e(TAG, "handleActivityResume: No next CCT URL in pool. Returning to launcher.")
+                isCctOpen = false
+                isLauncherCct = false
+                currentCctLoopCount = 0
+                notifyLauncherCctFinished()
+                return false
+            }
+        } else {
+            // Reached target limit (e.g. 5 closes reached)! Allow returning to launcher
+            android.util.Log.e(TAG, "handleActivityResume: Reached cct_close_loop_count ($maxLoop). Returning to launcher.")
+            isCctOpen = false
+            isLauncherCct = false
+            currentCctLoopCount = 0
+            notifyLauncherCctFinished()
+            return false
+        }
     }
 }
