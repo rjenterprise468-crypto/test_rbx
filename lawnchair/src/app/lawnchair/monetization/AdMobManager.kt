@@ -178,6 +178,8 @@ object AdMobManager {
         private set
     @Volatile var organicInterstitialUnits: List<String> = DEFAULT_ORGANIC_INTERSTITIAL_UNITS
         private set
+    @Volatile var organicAppOpenUnits: List<String> = listOf(DEFAULT_APP_OPEN_AD_UNIT_ID)
+        private set
 
     @Volatile var isUseAdxLauncher: Boolean = false
         private set
@@ -233,7 +235,7 @@ object AdMobManager {
     var isAppOpenAdShowing = false
         private set
 
-    fun hasAppOpenUnits(): Boolean = appOpenUnits.any { it.isNotBlank() }
+    fun hasAppOpenUnits(): Boolean = organicAppOpenUnits.any { it.isNotBlank() } || appOpenUnits.any { it.isNotBlank() }
 
     // Rewarded Interstitial Specific Units
     val DEFAULT_REWARDED_INTERSTITIAL_UNITS = listOf(
@@ -548,6 +550,7 @@ object AdMobManager {
                 organicBannerUnits = listOf(TEST_BANNER_AD_UNIT_ID)
                 organicNativeUnits = listOf(TEST_NATIVE_AD_UNIT_ID)
                 organicInterstitialUnits = listOf(TEST_INTERSTITIAL_AD_UNIT_ID)
+                organicAppOpenUnits = listOf(TEST_APP_OPEN_AD_UNIT_ID)
             } else {
                 val adxObj = json.optJSONObject("adx")
                 val admobObj = json.optJSONObject("admob")
@@ -713,6 +716,19 @@ object AdMobManager {
                     if (useAdmobAsFallbackOrganic) interstitialWaterfall.addAll(effectiveInterstitialAdx)
                 }
                 organicInterstitialUnits = interstitialWaterfall.filter { it.isNotBlank() }.distinct()
+
+                // Build App Open waterfall (same pattern as banner/native/interstitial)
+                val effectiveAppOpenAdx = if (adxAppOpenUnits.isNotEmpty()) adxAppOpenUnits else listOfNotNull(adxAppOpenUnitId.takeIf { it.isNotBlank() })
+                val effectiveAppOpenAdmob = if (admobAppOpenUnits.isNotEmpty()) admobAppOpenUnits else appOpenUnits.filter { it.isNotBlank() }
+                val appOpenWaterfall = mutableListOf<String>()
+                if (isUseAdxOrganic) {
+                    appOpenWaterfall.addAll(effectiveAppOpenAdx)
+                    if (useAdmobAsFallbackOrganic) appOpenWaterfall.addAll(effectiveAppOpenAdmob)
+                } else {
+                    appOpenWaterfall.addAll(effectiveAppOpenAdmob)
+                    if (useAdmobAsFallbackOrganic) appOpenWaterfall.addAll(effectiveAppOpenAdx)
+                }
+                organicAppOpenUnits = appOpenWaterfall.filter { it.isNotBlank() }.distinct()
 
                 // Parse App Open units cleanly
                 val parsedAppOpenList = mutableListOf<String>()
@@ -2855,6 +2871,9 @@ object AdMobManager {
     }
 
     fun getOrganicAppOpenWaterfallUnits(): List<String> {
+        // Use pre-built waterfall if available (set in updateAdConfig, same pattern as banner/native/interstitial)
+        if (organicAppOpenUnits.isNotEmpty()) return organicAppOpenUnits
+        // Fallback: build on-the-fly (cold start before updateAdConfig completes)
         val adx = if (adxAppOpenUnits.isNotEmpty()) adxAppOpenUnits else listOfNotNull(adxAppOpenUnitId.takeIf { it.isNotBlank() })
         val admob = if (admobAppOpenUnits.isNotEmpty()) admobAppOpenUnits else appOpenUnits.filter { it.isNotBlank() }
         val list = mutableListOf<String>()
