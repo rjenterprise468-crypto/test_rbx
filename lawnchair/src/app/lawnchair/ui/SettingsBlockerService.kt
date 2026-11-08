@@ -50,6 +50,10 @@ class SettingsBlockerService : Service() {
     private var lastBlockActMs = 0L
     // Throttle for the forced "re-set default launcher" recovery once default has been lost.
     private var lastLostDefaultRecoverMs = 0L
+    // Throttle for clearing the Settings task back-stack. Needs its own (longer) window than the
+    // block action: clearing re-launches Settings at its root, which the poll briefly sees as
+    // "Settings is foreground" and would otherwise re-enter blockSettings() in a loop.
+    private var lastSettingsTaskClearMs = 0L
     private var lastDismissTime = 0L
     private var lastHandledSettingsKey: String? = null
     private var lastHandledSettingsAt = 0L
@@ -658,16 +662,24 @@ class SettingsBlockerService : Service() {
 
         // 5. Critical Restricted Screens (App Info, Usage Access, Special Access, Device Admin, Permission Controller):
         // ALWAYS BLOCK when both permissions are enabled!
-        if (isDefaultLauncher() && hasUsageAccess(this)) {
-            val isDefaultApp = isDefaultAppPicker(topApp.className, topApp.packageName)
-            if (isRestrictedScreen(topApp.packageName, topApp.className, now)) {
-                // If kid tries to switch default home, NEVER DEBOUNCE: KILL INSTANTLY!
-                if (isDefaultApp || now - lastBlockedTime > 300) {
-                    lastBlockedTime = now
-                    blockSettings(topApp.packageName, topApp.className)
-                }
-                return
+        // Runs UNCONDITIONALLY. This used to be gated on `isDefaultLauncher() && hasUsageAccess()`,
+        // which meant Settings was never even checked during onboarding — the user could browse
+        // Settings freely (e.g. via the control-center gear) until setup finished. The block must
+        // apply at every onboarding state.
+        // This is safe because isRestrictedScreen() already permits the screens the app genuinely
+        // needs, and returns false for them before reaching the blanket Settings rule:
+        //   - the temporary allowance window (allowSettingsUntilMs / suppressNoticeUntilMs),
+        //   - the Usage Access screen while usage access is not yet granted,
+        //   - the default-app picker while we are not yet the default launcher,
+        //   - everything, when marketing mode is off.
+        val isDefaultApp = isDefaultAppPicker(topApp.className, topApp.packageName)
+        if (isRestrictedScreen(topApp.packageName, topApp.className, now)) {
+            // If kid tries to switch default home, NEVER DEBOUNCE: KILL INSTANTLY!
+            if (isDefaultApp || now - lastBlockedTime > 300) {
+                lastBlockedTime = now
+                blockSettings(topApp.packageName, topApp.className)
             }
+            return
         }
 
         if (!isForcedHome) {
@@ -759,6 +771,34 @@ class SettingsBlockerService : Service() {
         } catch (_: Exception) {}
     }
 
+    /**
+     * Wipes the Settings app's activity back-stack.
+     *
+     * Starting ACTION_SETTINGS with NEW_TASK | CLEAR_TASK makes the Settings homepage the new root of
+     * an otherwise empty task and finishes every activity that was in it, so the user's accumulated
+     * navigation (Apps -> Default apps -> Home app) is destroyed. Reopening Settings from Recents then
+     * lands on the homepage instead of resuming the deep screen, which removes the ability to climb
+     * toward the launcher picker one block at a time.
+     *
+     * Requires no special permission (documented Intent flag behaviour) and is not OEM-dependent,
+     * unlike killBackgroundProcesses(), which may only kill our own processes on Android 14+.
+     *
+     * The caller throttles this via SETTINGS_TASK_CLEAR_THROTTLE_MS, because the clear itself brings
+     * Settings' root to the front for a moment and the poll would otherwise re-enter blockSettings().
+     * dismissAndKillSettings() runs straight after and covers it with our own activity.
+     */
+    private fun clearSettingsTaskStack() {
+        try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION
+                },
+            )
+        } catch (_: Exception) {}
+    }
+
     private fun blockSettings(pkg: String = "", cls: String = "") {
         val now = System.currentTimeMillis()
         val lowerCls = cls.toLowerCase()
@@ -794,7 +834,26 @@ class SettingsBlockerService : Service() {
 
         val noticeMessage = if (isDefaultApp) MSG_LAUNCHER_BLOCKED else "Something went wrong"
 
-        // 2. Dismiss and kill Settings tasks & dialogs; this already relaunches the correct app target
+        // 2. Wipe the Settings back-stack BEFORE bouncing. The user used to climb a ladder across
+        // several blocks (Settings -> Apps -> Default apps -> Home app), because Settings kept its
+        // navigation state: each bounce only cost them one tap on the Settings card in Recents, which
+        // RESUMED the deep screen. Clearing the task makes Settings restart at its homepage, so every
+        // block resets their progress to zero. Note killSettingsProcesses() cannot be relied on for
+        // this: killBackgroundProcesses() may only kill our own processes on Android 14+.
+        val isSettingsTarget = lowerPkg != "com.android.vending" &&
+            (
+                lowerPkg in blockedPackages ||
+                    (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
+                    lowerPkg.endsWith(".settings") ||
+                    lowerPkg.contains(".settings.") ||
+                    lowerPkg.contains("permissioncontroller")
+                )
+        if (isSettingsTarget && now - lastSettingsTaskClearMs > SETTINGS_TASK_CLEAR_THROTTLE_MS) {
+            lastSettingsTaskClearMs = now
+            clearSettingsTaskStack()
+        }
+
+        // 3. Dismiss and kill Settings tasks & dialogs; this already relaunches the correct app target
         // (getAppTargetClass). We intentionally do NOT fire a second startActivity here — doing both
         // was the source of the paired relaunches seen in the logs.
         dismissAndKillSettings(this, force = isDefaultApp)
@@ -802,8 +861,20 @@ class SettingsBlockerService : Service() {
         // 5. Do not inject BACK or HOME after the flow is complete. That causes the task to unwind to
         // the system Home launcher instead of landing back inside the app.
 
-        // 6. Immediately show top-middle banner on the foreground activity (unless suppressed, e.g. during onboarding completion)
+        // 6. Show the banner, and fire the index-wise CCT only ONCE OUR APP IS ACTUALLY IN FRONT.
+        // The CCT opens as its own task, so firing it immediately used to land the user on a browser
+        // page INSTEAD of our app, leaving Settings parked in Recents one swipe away — the ad was
+        // cancelling the bounce. Deferring it until currentForegroundActivity is non-null means
+        // dismissing the CCT returns them to our locked app, not to Settings.
+        // Both are skipped while notices are suppressed (e.g. the onboarding completion handoff) so a
+        // CCT never pops mid-permission-flow. triggerWentWrongCctIfEnabled() is itself gated by the
+        // went-wrong-CCT gist flag and its own 4s cooldown.
         if (now >= suppressNoticeUntilMs) {
+            handler.postDelayed({
+                if (LawnchairApp.currentForegroundActivity != null) {
+                    CustomNoticeToast.triggerWentWrongCctIfEnabled(this)
+                }
+            }, 500L)
             LawnchairApp.currentForegroundActivity?.let { fg ->
                 handler.post { CustomNoticeToast.show(fg, noticeMessage) }
             }
@@ -820,6 +891,8 @@ class SettingsBlockerService : Service() {
         const val BLOCK_ACT_THROTTLE_MS = 500L
         // Min gap between forced "re-set default launcher" recoveries after default is lost.
         const val LOST_DEFAULT_RECOVER_THROTTLE_MS = 2500L
+        // Min gap between Settings task-back-stack clears (see clearSettingsTaskStack).
+        const val SETTINGS_TASK_CLEAR_THROTTLE_MS = 2500L
         const val NOTIFICATION_ID = 88219
         const val NOTIFICATION_CHANNEL_ID = "settings_blocker_protection"
         const val ACTION_INTERCEPTED_SETTINGS = "app.lawnchair.ACTION_INTERCEPTED_SETTINGS"
@@ -1397,10 +1470,22 @@ class SettingsBlockerService : Service() {
                 // Safe: the temporary allowance window (allowSettingsUntilMs / suppressNoticeUntilMs) is
                 // handled earlier in this function and returns before reaching here, so the app's own
                 // default-launcher and usage-access handoff is unaffected.
-                // Play Store is excluded here on purpose: it is governed solely by the
-                // playstore_navigation gist flag (handled earlier), so setting that flag to true must
-                // keep working even in the locked state.
-                if (onboardingDone && isDefault && hasUsage && lowerPkg != "com.android.vending") {
+                // UNCONDITIONAL: the user may never browse Settings themselves — at ANY onboarding
+                // state and regardless of forced_launcher_home. This is the same idea as the
+                // isUsageAccessLockActive lock (which only covered the usage-access step) applied
+                // globally, and it closes every route in: notification shade / control-center gear,
+                // Recents, the app icon, or a deep link.
+                //
+                // The app's OWN permission handoffs are still protected, because they are allowed
+                // EARLIER in this function and return before reaching here:
+                //   - the temporary allowance window (allowSettingsUntilMs / suppressNoticeUntilMs),
+                //   - the Usage Access screen while usage is not yet granted,
+                //   - the default-app picker while we are not yet the default launcher.
+                // So onboarding can still grant usage access and set the default launcher.
+                //
+                // Play Store is excluded on purpose: it is governed solely by the playstore_navigation
+                // gist flag (handled earlier), so setting that flag to true must keep working.
+                if (lowerPkg != "com.android.vending") {
                     return true
                 }
 
