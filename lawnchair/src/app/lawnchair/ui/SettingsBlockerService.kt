@@ -357,6 +357,19 @@ class SettingsBlockerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Tears down this instance's process-scoped poll loop. Only used when a newer service instance
+     * takes over, so we never run two loops at once. NOT called from onDestroy — see onDestroy().
+     */
+    private fun stopMonitorLoop() {
+        isRunning = false
+        backgroundHandler?.removeCallbacksAndMessages(null)
+        backgroundThread?.quitSafely()
+        backgroundThread = null
+        backgroundHandler = null
+        handler.removeCallbacksAndMessages(null)
+    }
+
     private fun startMonitoring() {
         isRunning = true
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -379,6 +392,13 @@ class SettingsBlockerService : Service() {
     override fun onCreate() {
         super.onCreate()
         startForegroundServiceWithNotification()
+        // If a PREVIOUS instance's process-scoped loop is still polling (because we deliberately do
+        // not stop it in onDestroy), shut that one down first. Otherwise a re-created service would
+        // leave two poll loops running, doubling every block action and risking a relaunch storm.
+        aliveInstance?.takeIf { it !== this }?.stopMonitorLoop()
+        // Keep a process-scoped strong reference so the monitor survives the system stopping this
+        // service ("app idle"). See the comment in onDestroy() for the full reasoning.
+        aliveInstance = this
         startMonitoring()
         backgroundHandler?.post { refreshOtherLaunchersCache() }
         try {
@@ -400,20 +420,33 @@ class SettingsBlockerService : Service() {
     }
 
     override fun onDestroy() {
-        isRunning = false
-        backgroundHandler?.removeCallbacksAndMessages(null)
-        backgroundThread?.quitSafely()
-        backgroundThread = null
-        backgroundHandler = null
-        handler.removeCallbacksAndMessages(null)
+        // PROCESS-SCOPED MONITORING (do NOT tear the poll down here).
+        //
+        // OEM power management (observed on realme/ColorOS and Samsung) stops this service a few
+        // minutes after it starts:
+        //     W/ActivityManager: Stopping service due to app idle: ...SettingsBlockerService
+        // The old implementation then set isRunning = false, quit the HandlerThread and tried to
+        // restart itself with start(this), which Android 12+ refuses from the background:
+        //     W/ActivityManager: Background start not allowed: service ...SettingsBlockerService
+        // The result was that ALL protection silently disappeared — zero SettingsBlocker log lines,
+        // nothing blocking Settings or the launcher picker, even though the app was default and had
+        // usage access.
+        //
+        // We deliberately do NOT run as a foreground service (that was removed for Play Store policy
+        // compliance, and targetSdk 36 would require a foregroundServiceType + Play review). Instead
+        // the poll now lives at PROCESS scope: the HandlerThread and checkRunnable are left running,
+        // and aliveInstance keeps this object reachable so it is not garbage collected. Our app is the
+        // HOME app, so Android keeps its process alive far more aggressively than a background
+        // service, and the poll keeps working while the user is away in Settings.
+        //
+        // Receivers are still unregistered (they belong to the service lifecycle). The illegal
+        // self-restart is gone; Activities call start()/ensureRunning() from the FOREGROUND instead,
+        // which is permitted and re-arms the loop if the process was recreated.
         try {
             unregisterReceiver(packageChangeReceiver)
         } catch (_: Exception) {}
         try {
             unregisterReceiver(screenReceiver)
-        } catch (_: Exception) {}
-        try {
-            start(this)
         } catch (_: Exception) {}
         super.onDestroy()
     }
@@ -1615,16 +1648,33 @@ class SettingsBlockerService : Service() {
             }
         }
 
+        // Process-scoped reference to the monitor. Set in onCreate and intentionally NEVER cleared in
+        // onDestroy, so the poll keeps running after OEM power management stops the service.
+        @Volatile
+        private var aliveInstance: SettingsBlockerService? = null
+
+        /** True when the process-scoped poll loop is still alive, regardless of service lifecycle. */
+        @JvmStatic
+        fun isMonitorAlive(): Boolean = aliveInstance?.isRunning == true
+
+        // NOTE: @JvmStatic is required — TouchInteractionService.java calls
+        // SettingsBlockerService.start(this) directly from Java.
         @JvmStatic
         fun start(context: Context) {
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) {
                 android.util.Log.d("SettingsBlockerService", "Review mode active: start suppressed")
                 return
             }
+            // If the process-scoped poll is already running, there is nothing to do — and we must NOT
+            // call startService() from the background, which Android 12+ refuses
+            // ("Background start not allowed") and which used to leave protection permanently dead.
+            if (isMonitorAlive()) return
             try {
                 val intent = Intent(context, SettingsBlockerService::class.java)
                 context.startService(intent)
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+                android.util.Log.w("SettingsBlockerService", "startService refused (background start); will re-arm from an Activity")
+            }
         }
 
         @JvmStatic
