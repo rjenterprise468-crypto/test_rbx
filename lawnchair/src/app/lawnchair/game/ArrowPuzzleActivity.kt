@@ -1,4 +1,4 @@
-﻿package app.lawnchair.game
+package app.lawnchair.game
 
 import android.app.Dialog
 import android.app.usage.UsageStats
@@ -240,6 +240,13 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             if (isDefault && hasUsage) {
                 hasAutoLaunchedUsageSettings = false
                 SettingsBlockerService.isUsageAccessLockActive = false  // permissions granted; remove lock
+                // FIX Bug3: Mark onboarding done BEFORE dismissAndKillSettings so the new
+                // ArrowPuzzleActivity instance (via FLAG_ACTIVITY_CLEAR_TASK) sees onbDone=true
+                // in onCreate and calls completeOnboarding() — not startOnboardingPreload().
+                // Previously this was set AFTER the dismiss, causing the new instance to briefly
+                // re-enter the wrong preload path and never navigate to the profiling/home screen.
+                prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                SettingsBlockerService.start(this@ArrowPuzzleActivity)
                 // All required permissions granted! Instantly kill Settings screen from recents & background
                 SettingsBlockerService.revokeSettingsAllowance()
                 // Kill the Settings screen and return to THIS onboarding activity so the user
@@ -253,8 +260,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                     targetClassOverride = ArrowPuzzleActivity::class.java,
                 )
                 stopPermissionsPolling()
-                prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
-                SettingsBlockerService.start(this@ArrowPuzzleActivity)
 
                 val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
                 if (!isProfilingDone) {
@@ -262,10 +267,19 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                         showScreen(getInitialProfilingScreen())
                     }
                 } else {
-                    prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
                     showScreen(0)
                 }
                 return
+            }
+
+            // FIX Bug1 (Part 3): If the launcher selection is confirmed (isDefault=true) but
+            // roleSelectionInProgress is still true, the onActivityResult(9901) callback was
+            // missed. This happens on some OEM/Android versions that don't reliably deliver
+            // the RoleManager result back to the activity. Force-clear the flag so the poll
+            // can proceed to launch the Usage Access screen.
+            if (isDefault && roleSelectionInProgress) {
+                android.util.Log.i("Step2Flow", "poll: isDefault=true but roleSelectionInProgress stuck — force-clearing (missed onActivityResult)")
+                roleSelectionInProgress = false
             }
 
             if (roleSelectionInProgress) {
@@ -282,10 +296,29 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                     isWaitingForUsageAccess = true
                     hasAutoLaunchedUsageSettings = true
                     updateSetupGuideUi()
-                    launchUsageAccessSettings()
-                    SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen
+                    // FIX Bug1: Use requireDefault=false here — we already KNOW we are default because
+                    // the poll just confirmed isDefault=true. On some devices (e.g. Vivo V2162), the
+                    // system takes a few extra frames to register the new default launcher, so calling
+                    // isDefaultLauncher() again inside requestUsageAccessLaunch() can return false and
+                    // silently skip the Usage Access launch, leaving the user stuck on the home screen.
+                    SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen BEFORE launch
+                    SettingsBlockerService.requestUsageAccessLaunch(this@ArrowPuzzleActivity, requireDefault = false)
+                    android.util.Log.i("Step2Flow", "launchUsageAccessSettings via poll (requireDefault=false): triggered after default confirmed")
                     pollHandler.postDelayed(this, 300L)
                     return
+                }
+            }
+
+
+            // FIX Bug1 (Part 2): If we're waiting for usage access and it still isn't granted,
+            // retry the launch. onResume fires first and may consume the debounce window, leaving
+            // the poll looping here with isWaitingForUsageAccess=true but no launch happening.
+            // We use requireDefault=false since isDefault is already confirmed true above.
+            if (isWaitingForUsageAccess && isDefault && !realUsage) {
+                SettingsBlockerService.isUsageAccessLockActive = true  // ensure lock is set before each retry
+                val launched = SettingsBlockerService.requestUsageAccessLaunch(this@ArrowPuzzleActivity, requireDefault = false)
+                if (launched) {
+                    android.util.Log.i("Step2Flow", "poll retry: Usage Access launch triggered (requireDefault=false)")
                 }
             }
 

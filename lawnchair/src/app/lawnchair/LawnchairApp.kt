@@ -59,7 +59,13 @@ class LawnchairApp : Application() {
     private val isRecentsComponent: Boolean by unsafeLazy { checkRecentsComponent() }
     private val recentsEnabled: Boolean get() = compatible && isRecentsComponent
     private val isAtleastT = Utilities.ATLEAST_T
-    internal var accessibilityService: LawnchairAccessibilityService? = null
+    // NOTE: LawnchairAccessibilityService was never declared in AndroidManifest.xml, so Android could
+    // never bind it — it never ran and this was always null. The blocker therefore always relied on the
+    // SettingsBlockerService poll (default-launcher + usage-access permissions only). The dead service
+    // has been removed; this field is kept (as the base type) so existing null-safe
+    // `accessibilityService?.performGlobalAction(...)` call sites keep compiling and behave exactly as
+    // before (no-op). Do not reintroduce an accessibility dependency.
+    internal var accessibilityService: android.accessibilityservice.AccessibilityService? = null
     val isVibrateOnIconAnimation: Boolean by unsafeLazy { getSystemUiBoolean("config_vibrateOnIconAnimation", false) }
 
     private class AdSafetyBridge(private val act: Activity) {

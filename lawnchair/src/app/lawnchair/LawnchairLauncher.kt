@@ -610,8 +610,30 @@ class LawnchairLauncher :
             ?: intent?.component?.packageName
             ?: intent?.`package`
 
-        if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
-            (targetPackage == "com.android.vending" || intent?.data?.scheme == "market" || intent?.data?.host == "play.google.com")) {
+        val navBlocked = !app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this)
+
+        val isPlayStoreTarget = targetPackage == "com.android.vending" ||
+            intent?.data?.scheme == "market" ||
+            intent?.data?.host == "play.google.com"
+
+        // Same treatment as the Play Store for Settings: tapping a Settings icon from the launcher
+        // must not open it — show the notice (which fires the "went wrong" CCT when that gist flag is
+        // on) and swallow the launch. Uses the canonical blockedPackages list so OEM Settings variants
+        // (Samsung / Oppo / Vivo / Xiaomi / Transsion ...) are covered too, plus a generic suffix check.
+        // Skipped while settings are TEMPORARILY allowed, so the onboarding default-launcher and
+        // usage-access handoff is never broken. The app's own permission flows call startActivity()
+        // directly and do not pass through startActivitySafely, so they are unaffected either way.
+        val lowerTarget = targetPackage?.lowercase()
+        val isSettingsTarget = lowerTarget != null &&
+            System.currentTimeMillis() >= app.lawnchair.ui.SettingsBlockerService.allowSettingsUntilMs &&
+            (
+                lowerTarget in app.lawnchair.ui.SettingsBlockerService.blockedPackages ||
+                    (lowerTarget.startsWith("com.android.settings") && !lowerTarget.contains("camera")) ||
+                    lowerTarget.endsWith(".settings") ||
+                    lowerTarget.contains(".settings.")
+                )
+
+        if (navBlocked && (isPlayStoreTarget || isSettingsTarget)) {
             app.lawnchair.ui.CustomNoticeToast.show(this, "Something went wrong", triggerCct = true)
             return null
         }
