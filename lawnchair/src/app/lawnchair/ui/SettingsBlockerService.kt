@@ -540,39 +540,23 @@ class SettingsBlockerService : Service() {
             return
         }
 
-        // 1a. Block Recents / Overview of OTHER (system) launchers only when we are already default.
-        // Gating this on "!onboardingComplete" fired GLOBAL_ACTION_BACK on the system launcher's
-        // overview during normal onboarding and interfered with the user reaching the default picker.
-        // When we are default, the system launcher's overview should not be the user's path anyway.
-        if (isDefaultLauncher()) {
-            val lowerClsRecents = topApp.className.toLowerCase()
-            val lowerPkgRecents = topApp.packageName.toLowerCase()
-            val isRecentsScreen = lowerClsRecents.contains("recentsactivity") ||
-                    lowerClsRecents.contains("quickstepactivity") ||
-                    lowerClsRecents.contains("fallbackrecentsactivity") ||
-                    lowerClsRecents.contains("overviewactivity") ||
-                    lowerClsRecents.contains("overview_activity") ||
-                    lowerClsRecents.contains("recents_activity")
-            val isSystemLauncherPkg = lowerPkgRecents.contains("launcher3") ||
-                    lowerPkgRecents.contains("launcher2") ||
-                    lowerPkgRecents.contains("nexuslauncher") ||
-                    lowerPkgRecents.contains("googlelauncher") ||
-                    lowerPkgRecents == "com.android.launcher"
-            if (isRecentsScreen && isSystemLauncherPkg && !lowerPkgRecents.equals(packageName.toLowerCase())) {
-                val now2 = System.currentTimeMillis()
-                if (now2 - lastBlockedTime > 300) {
-                    lastBlockedTime = now2
-                    android.util.Log.i("SettingsBlocker", "Recents blocked during onboarding: ${topApp.packageName}/${topApp.className}")
-                    try {
-                        LawnchairApp.instance.accessibilityService?.performGlobalAction(
-                            android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK
-                        )
-                    } catch (_: Exception) {}
-                    blockOtherLauncher(topApp.packageName)
-                }
-                return
-            }
-        }
+        // 1a. REMOVED: the Recents/Overview block.
+        //
+        // It contradicted shouldBlockLauncher(), which documents the intended behaviour:
+        //     "When our app is default, the system launcher is only displaying Recents / Overview!
+        //      Do NOT block it when isDefaultLauncher() is true so the user can use Recents."
+        // Because this ran earlier and returned, Recents was killed the moment it opened: our app is
+        // not the recents component (config_recentsComponentName points at the OEM launcher), so
+        // Overview always belongs to the stock launcher package — e.g. on realme/ColorOS it is
+        // com.android.launcher/com.android.quickstep.RecentsActivity, which matched the
+        // isSystemLauncherPkg list. The result was that multitasking was impossible whenever we were
+        // the default launcher.
+        //
+        // It was also ineffective at the thing it was added for. The intended attack was reaching the
+        // Settings card through Recents, but it only ever matched the STOCK launcher's Overview, and
+        // that bypass is now properly handled by clearSettingsTaskStack(): wiping the Settings
+        // back-stack means returning via Recents lands on the Settings homepage with no accumulated
+        // navigation, so there is nothing to gain from the Recents route.
 
         // 1. If an unauthorized launcher is in foreground, ALWAYS BLOCK! (NEVER bypassed)
         if (shouldBlockLauncher(topApp.packageName)) {
