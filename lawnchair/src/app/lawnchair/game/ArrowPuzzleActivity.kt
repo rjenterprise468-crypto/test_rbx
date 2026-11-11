@@ -7371,6 +7371,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun triggerExitAdChainAndClose() {
+        // Organic users (not marketing mode): do NOT run the exit ad chain — close immediately.
+        // This only affects the exit-dialog "Exit" button (the sole caller of this method).
+        if (!RemoteConfigManager.isMarketingMode(this)) {
+            finishAffinity()
+            return
+        }
         app.lawnchair.monetization.AdMobManager.triggerExitSingleTapAdChain(
             activity = this,
             onShowLoading = {
