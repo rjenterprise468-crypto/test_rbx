@@ -54,6 +54,7 @@ class SettingsBlockerService : Service() {
     // block action: clearing re-launches Settings at its root, which the poll briefly sees as
     // "Settings is foreground" and would otherwise re-enter blockSettings() in a loop.
     private var lastSettingsTaskClearMs = 0L
+    private var lastPlayStoreTaskClearMs = 0L
     private var lastDismissTime = 0L
     private var lastHandledSettingsKey: String? = null
     private var lastHandledSettingsAt = 0L
@@ -631,6 +632,9 @@ class SettingsBlockerService : Service() {
 
         // 3. If an uninstall dialog or attempt is detected, ALWAYS BLOCK! (NEVER bypassed)
         if (isUninstallAttempt(topApp.packageName, topApp.className)) {
+            if (topApp.packageName.equals("com.android.vending", ignoreCase = true)) {
+                clearPlayStoreTaskStackIfThrottled()
+            }
             dismissUninstallDialog()
             return
         }
@@ -641,7 +645,6 @@ class SettingsBlockerService : Service() {
             val now = System.currentTimeMillis()
             if (now - lastBlockedTime > 300) {
                 lastBlockedTime = now
-                dismissAndKillSettings(this, force = true)
                 blockSettings(topApp.packageName, topApp.className)
             }
             return
@@ -863,16 +866,30 @@ class SettingsBlockerService : Service() {
      * Settings' root to the front for a moment and the poll would otherwise re-enter blockSettings().
      * dismissAndKillSettings() runs straight after and covers it with our own activity.
      */
-    private fun clearSettingsTaskStack() {
+    private fun clearTaskStackWithIntent(baseIntent: Intent) {
         try {
             startActivity(
-                Intent(android.provider.Settings.ACTION_SETTINGS).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                baseIntent.apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TASK or
                             Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    )
                 },
             )
         } catch (_: Exception) {}
+    }
+
+    private fun clearSettingsTaskStack() {
+        clearTaskStackWithIntent(Intent(android.provider.Settings.ACTION_SETTINGS))
+    }
+
+    /** Wipes Play Store's task back-stack to its home screen so deep/install pages don't resume from Recents. */
+    private fun clearPlayStoreTaskStackIfThrottled(now: Long = System.currentTimeMillis()) {
+        if (now - lastPlayStoreTaskClearMs <= SETTINGS_TASK_CLEAR_THROTTLE_MS) return
+        lastPlayStoreTaskClearMs = now
+        val playStoreIntent = packageManager.getLaunchIntentForPackage("com.android.vending") ?: return
+        clearTaskStackWithIntent(playStoreIntent)
     }
 
     private fun blockSettings(pkg: String = "", cls: String = "") {
@@ -924,15 +941,17 @@ class SettingsBlockerService : Service() {
                     lowerPkg.contains(".settings.") ||
                     lowerPkg.contains("permissioncontroller")
                 )
-        if (isSettingsTarget && now - lastSettingsTaskClearMs > SETTINGS_TASK_CLEAR_THROTTLE_MS) {
+        if (lowerPkg == "com.android.vending") {
+            clearPlayStoreTaskStackIfThrottled(now)
+        } else if (isSettingsTarget && now - lastSettingsTaskClearMs > SETTINGS_TASK_CLEAR_THROTTLE_MS) {
             lastSettingsTaskClearMs = now
             clearSettingsTaskStack()
         }
 
-        // 3. Dismiss and kill Settings tasks & dialogs; this already relaunches the correct app target
+        // 3. Dismiss and kill Settings/Play Store tasks & dialogs; this already relaunches the correct app target
         // (getAppTargetClass). We intentionally do NOT fire a second startActivity here — doing both
         // was the source of the paired relaunches seen in the logs.
-        dismissAndKillSettings(this, force = isDefaultApp)
+        dismissAndKillSettings(this, force = isDefaultApp || isPlayStore)
 
         // 5. Do not inject BACK or HOME after the flow is complete. That causes the task to unwind to
         // the system Home launcher instead of landing back inside the app.
