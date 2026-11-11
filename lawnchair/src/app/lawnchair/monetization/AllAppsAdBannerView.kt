@@ -54,6 +54,7 @@ class AllAppsAdBannerView @JvmOverloads constructor(
             isClickable = true
             isFocusable = true
             setOnClickListener {
+                if (PaymentManager.isPaymentDone(context)) return@setOnClickListener
                 val isDefault = context.isDefaultLauncher()
                 if (!isDefault && !app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) {
                     return@setOnClickListener
@@ -153,6 +154,10 @@ class AllAppsAdBannerView @JvmOverloads constructor(
         }
         card.addView(playBtn)
         addView(card)
+
+        if (PaymentManager.isPaymentDone(context)) {
+            visibility = View.GONE
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -170,7 +175,7 @@ class AllAppsAdBannerView @JvmOverloads constructor(
 
     override fun shouldDraw(): Boolean = visibility != GONE
 
-    override fun hasVisibleContent(): Boolean = true
+    override fun hasVisibleContent(): Boolean = visibility != GONE
 
     override fun setVerticalScroll(scroll: Int, isScrolledOut: Boolean) {
         translationY = scroll.toFloat()

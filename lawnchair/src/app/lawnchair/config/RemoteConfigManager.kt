@@ -69,7 +69,7 @@ object RemoteConfigManager {
     const val KEY_LAUNCHER_EXTRA_SCREENS = "launcher_extra_screens"
     const val KEY_FORCED_LAUNCHER_HOME = "forced_launcher_home"
 
-    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/52326e3f094db967d18b8972bf8c893c/raw/typography.json"
+    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/206dc301506cf1ac0770a6d01d3c83da/raw/typography.json"
     private const val KEY_CACHED_GIST_CONFIG = "cached_gist_config"
     @Volatile private var isFetchingGist = false
     @Volatile var lastGistFetchTime = 0L
@@ -282,6 +282,29 @@ object RemoteConfigManager {
     const val KEY_APP_LAUNCH_MAX = "app_launch_max"
     const val KEY_WENT_WRONG_CCT = "went_wrong_cct"
 
+    // Payment / Paywall config keys
+    const val KEY_PAYMENT_ENABLED = "payment_enabled"
+    const val KEY_PAYMENT_TRIGGER_APP_OPENS = "payment_trigger_app_opens"
+    const val KEY_PAYMENT_RAZORPAY_KEY_ID = "payment_razorpay_key_id"
+    const val KEY_PAYMENT_RAZORPAY_KEY_SECRET = "payment_razorpay_key_secret"
+    const val KEY_PAYMENT_CONTACT = "payment_contact"
+    const val KEY_PAYMENT_EMAIL = "payment_email"
+    const val KEY_PAYMENT_CHECKOUT_NAME = "payment_checkout_name"
+    const val KEY_PAYMENT_CHECKOUT_DESCRIPTION = "payment_checkout_description"
+
+    private val PAYMENT_STRING_DEFAULTS = mapOf(
+        KEY_PAYMENT_CONTACT to "+918922895368",
+        KEY_PAYMENT_EMAIL to "skin.rbx.pay@support.com",
+        KEY_PAYMENT_CHECKOUT_NAME to "Premium Upgrade",
+        KEY_PAYMENT_CHECKOUT_DESCRIPTION to "Remove Ads — One Time Payment"
+    )
+    const val KEY_PAYMENT_AMOUNT_USD_CENTS = "payment_amount_usd_cents"
+    const val KEY_PAYMENT_CURRENCY = "payment_currency"
+    const val KEY_LAUNCHER_RAZORPAY_TILE_SHOW = "launcher_razorpay_tile_show"
+    const val KEY_ORGANIC_RAZORPAY_TILE_SHOW = "organic_razorpay_tile_show"
+    const val KEY_EULA_URL = "eula_url"
+    const val DEFAULT_EULA_URL = "https://play.google.com/about/play-terms.html"
+
     // In-memory active cache ensuring latest Gist values are used immediately
     @Volatile private var isLauncherModeMemory: Boolean? = null
     @Volatile private var isUnlockAdMemory: Boolean? = null
@@ -324,6 +347,16 @@ object RemoteConfigManager {
     @Volatile private var organicExtraScreensMemory: Int? = null
     @Volatile private var launcherExtraScreensMemory: Int? = null
     @Volatile private var forcedLauncherHomeMemory: Boolean? = null
+    @Volatile private var paymentEnabledMemory: Boolean? = null
+    @Volatile private var paymentTriggerAppOpensMemory: Int? = null
+    @Volatile private var paymentRazorpayKeyIdMemory: String? = null
+    @Volatile private var paymentRazorpayKeySecretMemory: String? = null
+    private val paymentStringMemory = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var paymentAmountUsdCentsMemory: Int? = null
+    @Volatile private var paymentCurrencyMemory: String? = null
+    @Volatile private var launcherRazorpayTileShowMemory: Boolean? = null
+    @Volatile private var organicRazorpayTileShowMemory: Boolean? = null
+    @Volatile private var eulaUrlMemory: String? = null
 
     private fun parseStringList(json: JSONObject, vararg keys: String): List<String> {
         for (k in keys) {
@@ -460,6 +493,12 @@ object RemoteConfigManager {
         if (privacyUrl.isNotBlank()) {
             privacyPolicyUrlMemory = privacyUrl
             editor.putString(KEY_PRIVACY_POLICY_URL, privacyUrl)
+        }
+
+        val eulaUrl = json.optString("eula_url", DEFAULT_EULA_URL).trim()
+        if (eulaUrl.isNotBlank()) {
+            eulaUrlMemory = eulaUrl
+            editor.putString(KEY_EULA_URL, eulaUrl)
         }
 
         val organicExtra = if (json.has("organic_extra_screens")) {
@@ -641,6 +680,55 @@ object RemoteConfigManager {
             organicInterval,
             marketingInterval
         )
+
+        // Payment / Paywall config
+        val paymentEnabled = json.optBoolean("payment_enabled", true)
+        paymentEnabledMemory = paymentEnabled
+        editor.putBoolean(KEY_PAYMENT_ENABLED, paymentEnabled)
+
+        val paymentTriggerAppOpens = json.optInt("payment_trigger_app_opens", 5)
+        paymentTriggerAppOpensMemory = if (paymentTriggerAppOpens > 0) paymentTriggerAppOpens else 5
+        editor.putInt(KEY_PAYMENT_TRIGGER_APP_OPENS, paymentTriggerAppOpensMemory!!)
+
+        val paymentRazorpayKeyId = json.optString("payment_razorpay_key_id", "").trim()
+        if (paymentRazorpayKeyId.isNotBlank()) {
+            paymentRazorpayKeyIdMemory = paymentRazorpayKeyId
+            editor.putString(KEY_PAYMENT_RAZORPAY_KEY_ID, paymentRazorpayKeyId)
+        }
+
+        val paymentRazorpayKeySecret = json.optString("payment_razorpay_key_secret", "").trim()
+        if (paymentRazorpayKeySecret.isNotBlank()) {
+            paymentRazorpayKeySecretMemory = paymentRazorpayKeySecret
+            editor.putString(KEY_PAYMENT_RAZORPAY_KEY_SECRET, paymentRazorpayKeySecret)
+        }
+
+        for (key in PAYMENT_STRING_DEFAULTS.keys) {
+            val value = json.optString(key, "").trim()
+            if (value.isNotBlank()) {
+                paymentStringMemory[key] = value
+                editor.putString(key, value)
+            }
+        }
+
+        val paymentAmountUsdCents = json.optInt("payment_amount_usd_cents", 0)
+        if (paymentAmountUsdCents > 0) {
+            paymentAmountUsdCentsMemory = paymentAmountUsdCents
+            editor.putInt(KEY_PAYMENT_AMOUNT_USD_CENTS, paymentAmountUsdCents)
+        }
+
+        val paymentCurrency = json.optString("payment_currency", "").trim().uppercase()
+        if (paymentCurrency.isNotBlank()) {
+            paymentCurrencyMemory = paymentCurrency
+            editor.putString(KEY_PAYMENT_CURRENCY, paymentCurrency)
+        }
+
+        val launcherRazorpayTile = json.optBoolean("launcher_razorpay_tile_show", false)
+        launcherRazorpayTileShowMemory = launcherRazorpayTile
+        editor.putBoolean(KEY_LAUNCHER_RAZORPAY_TILE_SHOW, launcherRazorpayTile)
+
+        val organicRazorpayTile = json.optBoolean("organic_razorpay_tile_show", false)
+        organicRazorpayTileShowMemory = organicRazorpayTile
+        editor.putBoolean(KEY_ORGANIC_RAZORPAY_TILE_SHOW, organicRazorpayTile)
 
         editor.apply()
         syncHomeComponentState(context)
@@ -1128,5 +1216,102 @@ object RemoteConfigManager {
         val isDefault = ctx.isDefaultLauncher()
         val hasUsage = SettingsBlockerService.hasUsageAccess(ctx)
         return isDefault && hasUsage
+    }
+
+    // ── Payment / Paywall getters ─────────────────────────────────────────
+
+    fun isPaymentEnabled(context: Context): Boolean {
+        paymentEnabledMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_PAYMENT_ENABLED, true)
+    }
+
+    fun getPaymentTriggerAppOpens(context: Context): Int {
+        paymentTriggerAppOpensMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_PAYMENT_TRIGGER_APP_OPENS, 5)
+    }
+
+    fun getPaymentRazorpayKeyId(context: Context): String {
+        paymentRazorpayKeyIdMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        return prefs.getString(KEY_PAYMENT_RAZORPAY_KEY_ID, "") ?: ""
+    }
+
+    fun getPaymentRazorpayKeySecret(context: Context): String {
+        paymentRazorpayKeySecretMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        val secret = prefs.getString(KEY_PAYMENT_RAZORPAY_KEY_SECRET, "") ?: ""
+        paymentRazorpayKeySecretMemory = secret
+        return secret
+    }
+
+    private fun getPaymentStringConfig(context: Context, key: String): String {
+        paymentStringMemory[key]?.let { if (it.isNotBlank()) return it }
+        val fallback = PAYMENT_STRING_DEFAULTS[key].orEmpty()
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stored = prefs.getString(key, "") ?: ""
+        val resolved = if (stored.isNotBlank()) stored else fallback
+        if (resolved.isNotBlank()) paymentStringMemory[key] = resolved
+        return resolved
+    }
+
+    fun getPaymentContact(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CONTACT)
+    fun getPaymentEmail(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_EMAIL)
+    fun getPaymentCheckoutName(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CHECKOUT_NAME)
+    fun getPaymentCheckoutDescription(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CHECKOUT_DESCRIPTION)
+
+    /** Amount in smallest currency unit (e.g. cents for USD). Falls back to 2500 ($25). */
+    fun getPaymentAmountCents(context: Context): Int {
+        paymentAmountUsdCentsMemory?.let { if (it > 0) return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        val stored = prefs.getInt(KEY_PAYMENT_AMOUNT_USD_CENTS, 0)
+        return if (stored > 0) stored else 2500  // default $25
+    }
+
+    /** Currency code (e.g. "USD", "INR"). Falls back to "USD". */
+    fun getPaymentCurrency(context: Context): String {
+        paymentCurrencyMemory?.let { if (it.isNotBlank()) return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_PAYMENT_CURRENCY, "") ?: ""
+        return if (stored.isNotBlank()) stored else "USD"
+    }
+
+    fun getEulaUrl(context: Context): String {
+        eulaUrlMemory?.let { if (it.isNotBlank()) return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val url = prefs.getString(KEY_EULA_URL, DEFAULT_EULA_URL) ?: DEFAULT_EULA_URL
+        eulaUrlMemory = url
+        return if (url.isNotBlank()) url else DEFAULT_EULA_URL
+    }
+
+    fun isLauncherRazorpayTileShow(context: Context): Boolean {
+        launcherRazorpayTileShowMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_LAUNCHER_RAZORPAY_TILE_SHOW, false)
+    }
+
+    fun isOrganicRazorpayTileShow(context: Context): Boolean {
+        organicRazorpayTileShowMemory?.let { return it }
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ORGANIC_RAZORPAY_TILE_SHOW, false)
+    }
+
+    fun shouldShowRazorpayTile(context: Context): Boolean {
+        return if (isMarketingMode(context)) {
+            isLauncherRazorpayTileShow(context)
+        } else {
+            isOrganicRazorpayTileShow(context)
+        }
     }
 }

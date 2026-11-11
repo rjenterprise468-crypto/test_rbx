@@ -107,6 +107,7 @@ class LawnchairApp : Application() {
         } catch (_: Exception) {}
         app.lawnchair.config.RemoteConfigManager.initialize(this)
         app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
+        app.lawnchair.analytics.FirestoreAnalyticsTracker.retryPendingPaymentUpload(this)
         app.lawnchair.monetization.AdMobManager.initialize(this)
         try {
             android.webkit.WebView.setWebContentsDebuggingEnabled(true)
@@ -135,28 +136,33 @@ class LawnchairApp : Application() {
         }
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+            private fun isAdSdkActivity(activity: Activity): Boolean {
+                val className = activity.javaClass.name
+                return className.contains("AdActivity") || className.contains("ads.mobile.sdk")
+            }
+
+            private fun applySecureFlagIfOwned(activity: Activity) {
+                if (isAdSdkActivity(activity)) return
                 try {
                     activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } catch (_: Exception) {}
+            }
 
-                val className = activity.javaClass.name
-                if (className.contains("AdActivity") || className.contains("ads.mobile.sdk")) {
-                    Log.e(TAG, "AdActivity created: $className")
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                applySecureFlagIfOwned(activity)
+
+                if (isAdSdkActivity(activity)) {
+                    Log.e(TAG, "AdActivity created: ${activity.javaClass.name}")
                     dumpGraphicsAndCodecLogs("AdActivityCreated")
                     setupAdActivitySafety(activity)
                 }
             }
 
             override fun onActivityStarted(activity: Activity) {
-                try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } catch (_: Exception) {}
+                applySecureFlagIfOwned(activity)
             }
             override fun onActivityResumed(activity: Activity) {
-                try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } catch (_: Exception) {}
+                applySecureFlagIfOwned(activity)
                 currentForegroundActivity = activity
                 app.lawnchair.monetization.AdMobManager.updateForegroundActivity(activity)
                 app.lawnchair.monetization.AdMobManager.onActivityResumed(activity)
@@ -165,9 +171,8 @@ class LawnchairApp : Application() {
                     app.lawnchair.monetization.CctHelper.handleActivityResume(activity)
                 }
 
-                val className = activity.javaClass.name
-                if (className.contains("AdActivity") || className.contains("ads.mobile.sdk")) {
-                    Log.e(TAG, "AdActivity resumed: $className")
+                if (isAdSdkActivity(activity)) {
+                    Log.e(TAG, "AdActivity resumed: ${activity.javaClass.name}")
                     dumpGraphicsAndCodecLogs("AdActivityResumed")
                     setupAdActivitySafety(activity)
                 }
@@ -356,7 +361,8 @@ class LawnchairApp : Application() {
                 }.start()
             }
         })
-        if (app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(this)) {
+        if (!app.lawnchair.monetization.PaymentManager.isPaymentDone(this) &&
+            app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(this)) {
             app.lawnchair.ui.SettingsBlockerService.start(this)
         }
     }

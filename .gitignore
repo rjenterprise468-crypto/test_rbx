@@ -27,3 +27,8 @@ play_store_assets/
 PLAY_STORE_LISTING_TEMPLATE.md
 
 .github/workflows/
+
+# Firebase Functions secrets
+functions/.env
+functions/node_modules/
+

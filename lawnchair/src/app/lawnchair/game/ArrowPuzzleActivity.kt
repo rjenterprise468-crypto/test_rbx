@@ -194,6 +194,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private lateinit var reviewTabToolsView: View
     private lateinit var reviewTabUsageView: View
     private lateinit var reviewTabPolicyView: View
+    private var adFreeTileCard: LinearLayout? = null
     private val reviewBottomNavItems = mutableListOf<LinearLayout>()
     private lateinit var organicBannerContainer: FrameLayout
     private lateinit var toolDetailsOverlay: View
@@ -206,8 +207,27 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private var organicOnboardingStep = 0
     private var organicNavCounter = 0
     private var toolsNativeContainer: FrameLayout? = null
-    private var isToolsNativeAdLoaded = false
     private var studioNativeContainer: FrameLayout? = null
+    private var currentToolBannerContainer: FrameLayout? = null
+
+    private fun closeToolDetailsOverlay() {
+        toolDetailsOverlay.visibility = View.GONE
+        if (::organicBannerContainer.isInitialized) {
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer)
+        }
+    }
+
+    private fun closeSubGuideDetailsOverlay() {
+        subGuideDetailsOverlay.visibility = View.GONE
+        val targetBanner = if (::toolDetailsOverlay.isInitialized && toolDetailsOverlay.visibility == View.VISIBLE) {
+            currentToolBannerContainer ?: if (::organicBannerContainer.isInitialized) organicBannerContainer else null
+        } else if (::organicBannerContainer.isInitialized) {
+            organicBannerContainer
+        } else null
+        if (targetBanner != null) {
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, targetBanner)
+        }
+    }
 
     private fun onOrganicNavigation() {
         executeNavigationWithAd {}
@@ -437,6 +457,14 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                     (10 * density).toInt(),
                     (4 * density).toInt() + navInsets.bottom
                 )
+
+                // Apply status bar & navigation bar insets to detail overlays so buttons never overlap system bars
+                if (::toolDetailsOverlay.isInitialized) {
+                    toolDetailsOverlay.setPadding(0, statusInsets.top, 0, navInsets.bottom)
+                }
+                if (::subGuideDetailsOverlay.isInitialized) {
+                    subGuideDetailsOverlay.setPadding(0, statusInsets.top, 0, navInsets.bottom)
+                }
             }
 
             // 3. Profiling Questionnaire Screen
@@ -541,7 +569,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val profDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
         val needsInitialSplash = !onbDone && !profDone
 
-        if (RemoteConfigManager.isForcedLauncherHome(this)) {
+        if (RemoteConfigManager.isMarketingMode(this)) {
             try {
                 SettingsBlockerService.start(this)
             } catch (_: Exception) {}
@@ -721,7 +749,15 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         // Periodically refresh Gist config in background if > 15s elapsed
         if (System.currentTimeMillis() - RemoteConfigManager.lastGistFetchTime >= 15_000L) {
-            RemoteConfigManager.fetchFromGist(this)
+            RemoteConfigManager.fetchFromGist(this) {
+                runOnUiThread { refreshAdFreeTileCard() }
+            }
+        }
+        refreshAdFreeTileCard()
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) {
+            if (::organicBannerContainer.isInitialized) organicBannerContainer.visibility = View.GONE
+            toolsNativeContainer?.visibility = View.GONE
+            studioNativeContainer?.visibility = View.GONE
         }
 
         // Check for Google Play in-app update if enabled via remote Gist
@@ -755,9 +791,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val hasUsage = !needUsage || realUsage
 
         val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
-        if (realUsage) {
-            SettingsBlockerService.start(this)
-        }
+        SettingsBlockerService.start(this)
         if (isDefault && hasUsage) {
             SettingsBlockerService.revokeSettingsAllowance()
         }
@@ -1758,9 +1792,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFF1EC"))
+                setColor(AppThemeColors.PRIMARY_LIGHT_TINT)
                 cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#FDBA9F"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY_BORDER_TINT)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1913,6 +1947,27 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         userCard.addView(userTextCol)
         container.addView(userCard)
 
+        // Optional Ad-Free Experience tile (controlled dynamically by Gist: organic_razorpay_tile_show / launcher_razorpay_tile_show)
+        val adFreeCard = createInfoClickableCard(
+            density = density,
+            icon = "✨",
+            title = "Ad-Free Experience",
+            subtitle = "Remove all ads & browse outfits ad-free (One-time pass)",
+            actionText = "Upgrade →"
+        ) {
+            if (!app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) {
+                val intent = Intent(this, PaymentActivity::class.java).apply {
+                    putExtra(PaymentActivity.EXTRA_LAUNCH_MODE, PaymentActivity.MODE_AD_FREE_TILE)
+                }
+                startActivity(intent)
+            } else {
+                CustomNoticeToast.show(this, "✅ Ad-Free Experience is already active!")
+            }
+        }
+        adFreeTileCard = adFreeCard
+        container.addView(adFreeCard)
+        refreshAdFreeTileCard()
+
         // Official Roblox Fan Content Disclaimer Card
         val disclaimerCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2064,13 +2119,48 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         return card
     }
 
+    private fun refreshAdFreeTileCard() {
+        val card = adFreeTileCard ?: return
+        val shouldShow = app.lawnchair.config.RemoteConfigManager.shouldShowRazorpayTile(this)
+        card.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        if (!shouldShow) return
+
+        val isPaid = app.lawnchair.monetization.PaymentManager.isPaymentDone(this)
+        val iconView = card.getChildAt(0) as? TextView
+        val textCol = card.getChildAt(1) as? LinearLayout
+        val titleView = textCol?.getChildAt(0) as? TextView
+        val subView = textCol?.getChildAt(1) as? TextView
+        val actionView = card.getChildAt(2) as? TextView
+
+        iconView?.text = if (isPaid) "✅" else "✨"
+        titleView?.text = if (isPaid) "Ad-Free Experience Active" else "Ad-Free Experience"
+        subView?.text = if (isPaid) {
+            "All ads disabled • Full skin catalog unlocked"
+        } else {
+            "Remove all ads & browse outfits ad-free (One-time pass)"
+        }
+        actionView?.text = if (isPaid) "Active ✓" else "Upgrade →"
+    }
+
     private fun openSkinItemDetails(item: RobloxSkinItem) {
         renderSkinDetails(item)
         toolDetailsOverlay.visibility = View.VISIBLE
     }
 
+    private fun destroyChildNativeAdViews(parent: ViewGroup) {
+        for (i in 0 until parent.childCount) {
+            val child = parent.getChildAt(i)
+            if (child is com.google.android.libraries.ads.mobile.sdk.nativead.NativeAdView) {
+                try { child.destroy() } catch (_: Exception) {}
+            } else if (child is ViewGroup) {
+                destroyChildNativeAdViews(child)
+            }
+        }
+    }
+
     private fun renderSkinDetails(item: RobloxSkinItem) {
         val density = resources.displayMetrics.density
+        destroyChildNativeAdViews(toolDetailsContentLayout)
         toolDetailsContentLayout.removeAllViews()
 
         // Back Button
@@ -2095,7 +2185,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetailsOverlay()
                 }
             }
         }
@@ -2151,9 +2241,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFF1EC"))
+                setColor(AppThemeColors.PRIMARY_LIGHT_TINT)
                 cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#FDBA9F"))
+                setStroke((1 * density).toInt(), AppThemeColors.PRIMARY_BORDER_TINT)
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2174,17 +2264,35 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         previewCard.addView(descView)
         toolDetailsContentLayout.addView(previewCard)
 
-        // Big Asset ID Copy Card
+        // Standard Native Ad slot directly above the Copy Roblox Asset ID card
+        if (app.lawnchair.monetization.AdMobManager.isAdRequestAllowed(this)) {
+            val skinNativeContainer = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (14 * density).toInt()
+                }
+            }
+            toolDetailsContentLayout.addView(skinNativeContainer)
+            app.lawnchair.monetization.AdMobManager.displayNativeAd(
+                this,
+                skinNativeContainer,
+                isExtraScreen = false,
+                isCompact = false
+            )
+        }
+
+        // Big Asset ID Copy Card (matches Home screen light card + Crimson CTA theme)
         val assetCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding((18 * density).toInt(), (16 * density).toInt(), (18 * density).toInt(), (16 * density).toInt())
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.parseColor("#1E1B4B"), Color.parseColor("#0F172A"))
-            ).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
                 cornerRadius = 16 * density
-                setStroke((1.5f * density).toInt(), AppThemeColors.PRIMARY)
+                setStroke((1 * density).toInt(), AppThemeColors.CARD_BORDER_LIGHT)
             }
+            elevation = 3 * density
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2196,7 +2304,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val idLabel = TextView(this).apply {
             text = "OFFICIAL ROBLOX ASSET ID"
             textSize = 10.5f
-            setTextColor(Color.parseColor("#FDBA9F"))
+            setTextColor(AppThemeColors.PRIMARY)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             letterSpacing = 0.05f
             layoutParams = LinearLayout.LayoutParams(
@@ -2211,7 +2319,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val idValue = TextView(this).apply {
             text = item.assetId
             textSize = 24f
-            setTextColor(Color.WHITE)
+            setTextColor(AppThemeColors.TEXT_PRIMARY_DARK)
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -2230,10 +2338,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             letterSpacing = 0.04f
             setPadding(0, (12 * density).toInt(), 0, (12 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(AppThemeColors.PRIMARY)
-                cornerRadius = 12 * density
-            }
+            background = AppThemeColors.createPrimaryButtonGradient(12 * density)
             isClickable = true
             isFocusable = true
             setOnClickListener {
@@ -2303,6 +2408,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             guideCard.addView(sView)
         }
         toolDetailsContentLayout.addView(guideCard)
+        toolDetailsScroll.scrollTo(0, 0)
     }
 
     private fun createReviewBottomNavBar(density: Float): View {
@@ -2422,15 +2528,26 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         reviewTabUsageView.visibility = if (tabIndex == 2) View.VISIBLE else View.GONE
         reviewTabPolicyView.visibility = if (tabIndex == 3) View.VISIBLE else View.GONE
 
-        if (tabIndex == 1 && !isToolsNativeAdLoaded) {
+        if (tabIndex == 0 && !app.lawnchair.monetization.AdMobManager.isOnboardingActive) {
+            studioNativeContainer?.let { cont ->
+                app.lawnchair.monetization.AdMobManager.displayNativeAd(this, cont)
+            }
+        }
+        if (tabIndex == 1) {
             toolsNativeContainer?.let { cont ->
-                isToolsNativeAdLoaded = true
                 app.lawnchair.monetization.AdMobManager.displayNativeAd(this, cont)
             }
         }
 
         if (tabIndex == 2) {
             updateReviewModeUsageUi()
+        }
+        if (tabIndex == 3) {
+            refreshAdFreeTileCard()
+        }
+
+        if (::organicBannerContainer.isInitialized && !app.lawnchair.monetization.AdMobManager.isOnboardingActive) {
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer)
         }
 
         for (i in reviewBottomNavItems.indices) {
@@ -2443,9 +2560,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
             if (isSelected) {
                 capsule?.background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#FFF1EC"))
+                    setColor(AppThemeColors.PRIMARY_LIGHT_TINT)
                     cornerRadius = 15 * density
-                    setStroke((1 * density).toInt(), Color.parseColor("#FDBA9F"))
+                    setStroke((1 * density).toInt(), AppThemeColors.PRIMARY_BORDER_TINT)
                 }
                 iconView?.setColorFilter(AppThemeColors.PRIMARY)
                 iconView?.animate()?.scaleX(1.1f)?.scaleY(1.1f)?.setDuration(150)?.start()
@@ -2478,7 +2595,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.parseColor("#0C0C12"))
+            setBackgroundColor(AppThemeColors.CARD_BG_LIGHT)
         }
 
         toolDetailsScroll = ScrollView(this).apply {
@@ -2495,7 +2612,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
-            setPadding((18 * density).toInt(), (40 * density).toInt(), (18 * density).toInt(), (32 * density).toInt())
+            setPadding((18 * density).toInt(), (18 * density).toInt(), (18 * density).toInt(), (32 * density).toInt())
         }
 
         toolDetailsScroll.addView(toolDetailsContentLayout)
@@ -2530,7 +2647,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetailsOverlay()
                 }
             }
         }
@@ -2917,6 +3034,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         toolDetailsContentLayout.addView(toolBannerContainer)
+        currentToolBannerContainer = toolBannerContainer
         app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, toolBannerContainer)
 
         // Native Ad inside Tool Details View
@@ -2954,7 +3072,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetailsOverlay()
                 }
             }
         }
@@ -2969,7 +3087,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.parseColor("#09090F"))
+            setBackgroundColor(AppThemeColors.CARD_BG_LIGHT)
         }
 
         subGuideDetailsScroll = ScrollView(this).apply {
@@ -3026,7 +3144,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    subGuideDetailsOverlay.visibility = View.GONE
+                    closeSubGuideDetailsOverlay()
                 }
             }
         }
@@ -3301,7 +3419,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    subGuideDetailsOverlay.visibility = View.GONE
+                    closeSubGuideDetailsOverlay()
                 }
             }
         }
@@ -3471,10 +3589,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         } catch (_: Exception) {}
 
-        // Preload interstitial so it is guaranteed ready by slide 3
-        if (app.lawnchair.monetization.AdMobManager.organicInterstitialInterval > 0) {
-            app.lawnchair.monetization.AdMobManager.preloadInterstitial(this)
-        }
+        // Strictly on-demand ad loading — do not preload interstitials in background here
 
         val contentBox = (organicOnboardingOverlay as? FrameLayout)?.getChildAt(0) as? LinearLayout ?: return
         val centerFrame = contentBox.getChildAt(1) as? FrameLayout ?: return
@@ -4725,6 +4840,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun launchUsageAccessSettings() {
+        SettingsBlockerService.start(this)
         // Route through the single debounced gate in SettingsBlockerService. This is the onboarding
         // owner of the Usage Access step, but LawnchairLauncher.onResume (brought forward as HOME the
         // instant the app becomes default) and UnlockAdReceiver can race it. The shared debounce
@@ -6526,7 +6642,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
             background = GradientDrawable().apply {
                 cornerRadius = 20 * density
-                setStroke((1.5f * density).toInt(), Color.parseColor("#FDBA9F"))
+                setStroke((1.5f * density).toInt(), AppThemeColors.PRIMARY_BORDER_TINT)
             }
         }
         centerBox.addView(iconBadge)
@@ -7021,23 +7137,36 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Do NOT pull activity back if an ad is currently presenting or showing!
-        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
-            android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint: Ad is currently showing fullscreen. Suppressing bringBack to allow ad playback.")
+        // Do NOT pull activity back if a fullscreen ad or ad click-through is active
+        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+            app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
+            app.lawnchair.monetization.CctHelper.isCctOpen) {
+            android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint: Ad/browser flow active. Suppressing bringBack.")
             return
         }
         // Apply forced_launcher_home only when config is true AND both permissions are enabled!
         if (RemoteConfigManager.isForcedLauncherHome(this)) {
             val profDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
             if (!profDone) {
-                try {
-                    val bringBack = Intent(this, ArrowPuzzleActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                // Delay slightly so GMA SDK's onAdClicked() callback has time to set the click-through flag
+                // before deciding whether to pull the user back from Home.
+                pollHandler.postDelayed({
+                    if (isFinishing || isDestroyed) return@postDelayed
+                    if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                        app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
+                        app.lawnchair.monetization.CctHelper.isCctOpen) {
+                        android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint (delayed): Ad click detected — keeping Chrome in foreground.")
+                        return@postDelayed
                     }
-                    startActivity(bringBack)
-                } catch (_: Exception) {}
+                    try {
+                        val bringBack = Intent(this, ArrowPuzzleActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        }
+                        startActivity(bringBack)
+                    } catch (_: Exception) {}
+                }, 250L)
             }
         }
     }
@@ -7062,7 +7191,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Back from Level 3: Sub-Guide Details Overlay
         if (::subGuideDetailsOverlay.isInitialized && subGuideDetailsOverlay.visibility == View.VISIBLE) {
             executeNavigationWithAd {
-                subGuideDetailsOverlay.visibility = View.GONE
+                closeSubGuideDetailsOverlay()
             }
             return
         }
@@ -7070,7 +7199,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Back from Level 2: Tool Details Overlay
         if (::toolDetailsOverlay.isInitialized && toolDetailsOverlay.visibility == View.VISIBLE) {
             executeNavigationWithAd {
-                toolDetailsOverlay.visibility = View.GONE
+                closeToolDetailsOverlay()
             }
             return
         }

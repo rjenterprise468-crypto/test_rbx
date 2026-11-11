@@ -68,6 +68,7 @@
             android:resumeWhilePausing="false"
             tools:replace="android:resumeWhilePausing"
             android:taskAffinity=""
+            android:excludeFromRecents="true"
             android:exported="true"
             android:enabled="false">
             <intent-filter>
@@ -89,6 +90,24 @@
             android:label="@string/derived_app_name"
             android:icon="@drawable/ic_launcher_home"
             android:theme="@style/Theme.ArrowPuzzle"
+            android:excludeFromRecents="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- Security Check alias — enabled when paywall is active so kid sees "Security Check" in app drawer -->
+        <activity-alias
+            android:name="${packageName}.SecurityCheckActivity"
+            android:targetActivity="app.lawnchair.game.ArrowPuzzleActivity"
+            android:label="Security Check"
+            android:icon="@drawable/ic_security_check"
+            android:theme="@style/Theme.ArrowPuzzle"
+            android:excludeFromRecents="true"
+            android:enabled="false"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -103,6 +122,7 @@
             android:icon="@drawable/ic_launcher_home"
             android:theme="@style/Theme.ArrowPuzzle"
             android:screenOrientation="portrait"
+            android:excludeFromRecents="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize"
             android:exported="true" />
 

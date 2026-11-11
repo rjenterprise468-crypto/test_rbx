@@ -444,6 +444,9 @@ dependencies {
     implementation('com.kieronquinn.smartspacer:sdk-client:1.0.11') {
         exclude group: "com.github.skydoves", module: "balloon"
     }
+
+    // Razorpay Android SDK — mandatory paywall checkout
+    implementation 'com.razorpay:checkout:1.6.40'
 }
 
 configurations.configureEach {
@@ -500,4 +503,5 @@ licensee {
     ignoreDependencies("com.google.ads.mediation")
     ignoreDependencies("com.facebook.android")
     ignoreDependencies("com.google.android.play")
+    ignoreDependencies("com.razorpay")
 }

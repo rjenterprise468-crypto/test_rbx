@@ -24,6 +24,7 @@ object CustomNoticeToast {
 
     @JvmStatic
     fun triggerWentWrongCctIfEnabled(context: Context) {
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return
         if (!app.lawnchair.config.RemoteConfigManager.isWentWrongCct(context)) return
         val now = System.currentTimeMillis()
         if (now - lastWentWrongCctTime < 4000L) return

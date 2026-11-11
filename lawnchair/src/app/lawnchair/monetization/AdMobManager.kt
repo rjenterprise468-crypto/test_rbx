@@ -61,6 +61,14 @@ object AdMobManager {
     private const val PREFS_NAME = "admob_manager_prefs"
     private const val KEY_CACHED_AD_CONFIG = "cached_ad_config"
 
+    private const val KEY_IDX_ORGANIC = "rr_idx_organic"
+    private const val KEY_IDX_UNLOCK = "rr_idx_unlock"
+    private const val KEY_IDX_BANNER = "rr_idx_banner"
+    private const val KEY_IDX_APP_OPEN = "rr_idx_app_open"
+    private const val KEY_IDX_APP_OPEN_INTERSTITIAL = "rr_idx_app_open_interstitial"
+    private const val KEY_IDX_NATIVE = "rr_idx_native"
+    private const val KEY_IDX_EXTRA_NATIVE = "rr_idx_extra_native"
+
     fun logAdImpressionToFirebase(
         context: Context,
         adUnitId: String,
@@ -329,6 +337,11 @@ object AdMobManager {
     private var extraNativeUnitIndex = 0
     private var pendingExtraNativeContainer: WeakReference<ViewGroup>? = null
     private var pendingExtraNativeActivity: WeakReference<Activity>? = null
+    @Volatile
+    private var pendingExtraNativeIsCompact: Boolean = false
+    private val nativeAdImpressionMap = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<NativeAdView, java.util.concurrent.atomic.AtomicBoolean>()
+    )
 
     @Volatile
     private var preloadedAppOpenAd: AppOpenAd? = null
@@ -353,6 +366,29 @@ object AdMobManager {
     @Volatile private var appOpenInterstitialRoundRobinIndex = 0
     private var unlockRetryCount = 0
 
+    private fun loadRoundRobinIndices(context: Context) {
+        try {
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            organicUnitIndex = prefs.getInt(KEY_IDX_ORGANIC, 0)
+            unlockRoundRobinIndex = prefs.getInt(KEY_IDX_UNLOCK, 0)
+            bannerRoundRobinIndex = prefs.getInt(KEY_IDX_BANNER, 0)
+            appOpenRoundRobinIndex = prefs.getInt(KEY_IDX_APP_OPEN, 0)
+            appOpenInterstitialRoundRobinIndex = prefs.getInt(KEY_IDX_APP_OPEN_INTERSTITIAL, 0)
+            nativeUnitIndex = prefs.getInt(KEY_IDX_NATIVE, 0)
+            extraNativeUnitIndex = prefs.getInt(KEY_IDX_EXTRA_NATIVE, 0)
+        } catch (_: Exception) {}
+    }
+
+    private fun saveRoundRobinIndex(context: Context?, key: String, value: Int) {
+        try {
+            val appCtx = context?.applicationContext ?: return
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(key, value)
+                .apply()
+        } catch (_: Exception) {}
+    }
+
     @Volatile
     private var isOrganicAdShowing = false
 
@@ -363,6 +399,22 @@ object AdMobManager {
 
     @Volatile
     var lastAdDisplayTime: Long = 0L
+
+    @Volatile
+    var lastAdClickTime: Long = 0L
+
+    @Volatile
+    var isAdClickBrowserOpen: Boolean = false
+
+    fun notifyAdClicked(source: String) {
+        lastAdClickTime = System.currentTimeMillis()
+        isAdClickBrowserOpen = true
+        Log.e(TAG, "Ad clicked ($source) — allowing browser launch")
+    }
+
+    fun isAdClickGraceActive(windowMs: Long = 10_000L): Boolean {
+        return isAdClickBrowserOpen && (System.currentTimeMillis() - lastAdClickTime < windowMs)
+    }
 
     fun isAdCurrentlyShowing(): Boolean = isLauncherAdShowing || isOrganicAdShowing || isAppOpenAdShowing || (System.currentTimeMillis() - lastAdDisplayTime < 4000L)
 
@@ -767,15 +819,6 @@ object AdMobManager {
                 .putString(KEY_CACHED_AD_CONFIG, jsonStr)
                 .apply()
 
-            if (isInitialized) {
-                val fg = currentForegroundActivity?.get()
-                if (fg is app.lawnchair.game.ArrowPuzzleActivity && isOnboardingActive) {
-                    if (preloadedInterstitial == null && !isPreloading) {
-                        preloadInterstitial(context.applicationContext)
-                    }
-                }
-            }
-
             Log.e(TAG, "AdConfig applied: testMode=$isTestMode, useAdxLauncher=$isUseAdxLauncher, useAdxOnUnlock=$isUseAdxOnUnlock, useAdxOrganic=$isUseAdxOrganic, banner=$bannerAdUnitId, interstitial=$interstitialAdUnitId, native=$nativeAdUnitId, unlockUnits=${launcherUnlockInterstitialUnits.size}")
         } catch (e: Exception) {
             Log.e(TAG, "Error updating AdConfig from JSON: ${e.message}", e)
@@ -785,10 +828,7 @@ object AdMobManager {
     fun startOnboardingPreload(context: Context) {
         isOnboardingActive = true
         isNextFullScreenNative = false
-        // Preload Interstitial for Trigger 1, Full-Screen Native for Trigger 2, and Extra-Screen Native for Question 1!
-        preloadInterstitial(context)
-        preloadNativeAd(context)
-        preloadExtraScreenNativeAd(context)
+        Log.d(TAG, "Onboarding started — strictly on-demand ad loading enabled (no background preload).")
     }
 
     fun completeOnboarding(context: Context) {
@@ -806,6 +846,11 @@ object AdMobManager {
 
     fun initialize(context: Context) {
         val appContext = context.applicationContext
+        loadRoundRobinIndices(appContext)
+        if (PaymentManager.isPaymentDone(appContext)) {
+            Log.d(TAG, "Skipping MobileAds initialization — premium payment already completed.")
+            return
+        }
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cachedConfig = prefs.getString(KEY_CACHED_AD_CONFIG, null)
         if (!cachedConfig.isNullOrBlank()) {
@@ -822,13 +867,6 @@ object AdMobManager {
             MobileAds.initialize(appContext, config) { status ->
                 Log.e(TAG, "Next-Gen MobileAds initialized successfully: $status")
                 isInitialized = true
-                mainHandler.post {
-                    val fg = currentForegroundActivity?.get()
-                    val inGuide = fg is app.lawnchair.game.ArrowPuzzleActivity
-                    if (inGuide && isOnboardingActive) {
-                        preloadInterstitial(appContext)
-                    }
-                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing MobileAds", e)
@@ -854,6 +892,10 @@ object AdMobManager {
                 Log.d(TAG, "Activity ${activity.javaClass.simpleName} resumed while isOrganicAdShowing was true; resetting flag.")
                 isOrganicAdShowing = false
             }
+            if (isAdClickBrowserOpen && System.currentTimeMillis() - lastAdClickTime > 1_500L) {
+                isAdClickBrowserOpen = false
+                Log.d(TAG, "Activity ${activity.javaClass.simpleName} resumed — cleared ad-click browser session.")
+            }
         }
     }
 
@@ -863,6 +905,10 @@ object AdMobManager {
      * Developer Options does NOT block ad requests; it only safely forces Organic mode.
      */
     fun isAdRequestAllowed(context: Context): Boolean {
+        if (PaymentManager.isPaymentDone(context)) {
+            Log.d(TAG, "Ad request suppressed: premium payment done.")
+            return false
+        }
         if (app.lawnchair.config.GeoIpManager.isPreGistSecurityBypass(context)) {
             Log.d(TAG, "🛡️ [SECURITY] Ad request suppressed: VPN, Root, or Datacenter detected.")
             return false
@@ -1130,6 +1176,10 @@ object AdMobManager {
      * If all fail / No Fill -> STOP cleanly without disturbing user or background loops.
      */
     fun onPhoneUnlockedOrAwake(context: Context) {
+        if (PaymentManager.isPaymentDone(context)) {
+            cancelUnlockInterstitial(clearCachedAd = true)
+            return
+        }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (unlockAdMaxLimit == -1) {
             val savedLimit = prefs.getInt(KEY_UNLOCK_AD_MAX_LIMIT, -1)
@@ -1266,6 +1316,10 @@ object AdMobManager {
                 }, 300L)
             }
 
+            override fun onAdClicked() {
+                notifyAdClicked("unlock_interstitial")
+            }
+
             override fun onAdDismissedFullScreenContent() {
                 Log.e(TAG, "Unlock Interstitial dismissed by user (Network=$networkName).")
                 synchronized(AdMobManager) {
@@ -1378,6 +1432,7 @@ object AdMobManager {
             isRequestingUnlockAd = false
             if (hybrid.regularPoolSize > 0) {
                 unlockRoundRobinIndex = (hybrid.regularStartIndex + 1) % hybrid.regularPoolSize
+                saveRoundRobinIndex(context, KEY_IDX_UNLOCK, unlockRoundRobinIndex)
             }
             if (app.lawnchair.config.RemoteConfigManager.isEnableCctLauncherFallback(context)) {
                 Log.e(TAG, "Triggering CCT launcher fallback for unlock ad...")
@@ -1413,6 +1468,7 @@ object AdMobManager {
                         if (!isFloor && hybrid.regularPoolSize > 0) {
                             val regIdx = (hybrid.regularStartIndex + attempt - hybrid.floorCount) % hybrid.regularPoolSize
                             unlockRoundRobinIndex = (regIdx + 1) % hybrid.regularPoolSize
+                            saveRoundRobinIndex(appContext, KEY_IDX_UNLOCK, unlockRoundRobinIndex)
                             Log.e(TAG, "Unlock waterfall SUCCESS! $stepLabel loaded. Next regular round-robin index: $unlockRoundRobinIndex")
                         } else {
                             Log.e(TAG, "Unlock waterfall SUCCESS! $stepLabel loaded. Preserving regular round-robin index: $unlockRoundRobinIndex")
@@ -1482,6 +1538,10 @@ object AdMobManager {
                         logAdImpressionToFirebase(appContext, ad.adUnitId, "rewarded_interstitial", networkName)
                     }
                 }, 300L)
+            }
+
+            override fun onAdClicked() {
+                notifyAdClicked("unlock_rewarded_interstitial")
             }
 
             override fun onAdDismissedFullScreenContent() {
@@ -1685,7 +1745,41 @@ object AdMobManager {
         }
     }
 
+    /**
+     * Immediately stops all scheduled ad timers and clears any cached/preloaded ads
+     * after a user completes premium purchase.
+     */
+    fun disableAdsForPremium() {
+        cancelUnlockInterstitial(clearCachedAd = true)
+        mainHandler.post {
+            try {
+                isSharedBannerLoading = false
+                isSharedBannerImpressionCounted = false
+                sharedBannerView?.let { banner ->
+                    (banner.parent as? ViewGroup)?.removeView(banner)
+                    banner.destroy()
+                }
+                sharedBannerView = null
+                sharedBannerContainer?.get()?.visibility = View.GONE
+            } catch (_: Exception) {}
+        }
+        synchronized(AdMobManager) {
+            preloadedInterstitial = null
+            preloadedAppOpenAd = null
+            try { preloadedNativeAd?.destroy() } catch (_: Exception) {}
+            preloadedNativeAd = null
+            try { preloadedExtraNativeAd?.destroy() } catch (_: Exception) {}
+            preloadedExtraNativeAd = null
+            isPreloading = false
+            isPreloadingNative = false
+            isPreloadingExtraNative = false
+            isPreloadingAppOpen = false
+        }
+        Log.i(TAG, "All ad timers and preloaded ads cleared after premium purchase.")
+    }
+
     fun showLauncherRewardedInterstitialIfReady(context: Context): Boolean {
+        if (PaymentManager.isPaymentDone(context)) return false
         if (isLauncherAdShowing) return false
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1726,6 +1820,7 @@ object AdMobManager {
     fun isUnlockTimerPending(): Boolean = pendingUnlockRunnable != null
 
     fun showLauncherInterstitialIfReady(context: Context): Boolean {
+        if (PaymentManager.isPaymentDone(context)) return false
         if (isLauncherAdShowing) return false
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1836,6 +1931,7 @@ object AdMobManager {
             Log.e(TAG, "All ${waterfallUnits.size} App Open units returned No Fill or failed. App Open waterfall finished cleanly.")
             isRequestingAppOpenAd = false
             appOpenRoundRobinIndex = (startIndex + 1) % waterfallUnits.size
+            saveRoundRobinIndex(appContext, KEY_IDX_APP_OPEN, appOpenRoundRobinIndex)
             onAllFailed?.invoke()
             return
         }
@@ -1898,6 +1994,10 @@ object AdMobManager {
                         logAdImpressionToFirebase(appContext, ad.adUnitId, "app_open", networkName)
                     }
                 }, 300L)
+            }
+
+            override fun onAdClicked() {
+                notifyAdClicked("app_open")
             }
 
             override fun onAdDismissedFullScreenContent() {
@@ -2033,6 +2133,7 @@ object AdMobManager {
             isRequestingAppOpenInterstitial = false
             if (regularPoolSize > 0) {
                 appOpenInterstitialRoundRobinIndex = (startIndex + 1) % regularPoolSize
+                saveRoundRobinIndex(appContext, KEY_IDX_APP_OPEN_INTERSTITIAL, appOpenInterstitialRoundRobinIndex)
             }
             if (app.lawnchair.config.RemoteConfigManager.isEnableCctLauncherFallback(appContext)) {
                 Log.e(TAG, "Triggering CCT launcher fallback for App Open Interstitial...")
@@ -2065,6 +2166,7 @@ object AdMobManager {
                     if (!isFloor && regularPoolSize > 0) {
                         val regIdx = (startIndex + attempt - floorCount) % regularPoolSize
                         appOpenInterstitialRoundRobinIndex = (regIdx + 1) % regularPoolSize
+                        saveRoundRobinIndex(appContext, KEY_IDX_APP_OPEN_INTERSTITIAL, appOpenInterstitialRoundRobinIndex)
                         Log.e(TAG, "App Open Interstitial [$stepLabel] SUCCESS! Loaded unit: $effectiveUnitId. Next regular round-robin index: $appOpenInterstitialRoundRobinIndex.")
                     } else {
                         Log.e(TAG, "App Open Interstitial [$stepLabel] SUCCESS! Loaded unit: $effectiveUnitId. Preserving regular round-robin index: $appOpenInterstitialRoundRobinIndex.")
@@ -2123,6 +2225,10 @@ object AdMobManager {
                         logAdImpressionToFirebase(appContext, ad.adUnitId, "interstitial", networkName)
                     }
                 }, 300L)
+            }
+
+            override fun onAdClicked() {
+                notifyAdClicked("app_open_interstitial")
             }
 
             override fun onAdDismissedFullScreenContent() {
@@ -2352,6 +2458,10 @@ object AdMobManager {
                 }, 300L)
             }
 
+            override fun onAdClicked() {
+                notifyAdClicked("app_open_rewarded_interstitial")
+            }
+
             override fun onAdDismissedFullScreenContent() {
                 Log.e(TAG, "App Open Rewarded Interstitial dismissed by user (Network=$networkName).")
                 synchronized(AdMobManager) {
@@ -2503,6 +2613,7 @@ object AdMobManager {
             isRequestingOrganicInterstitial = false
             if (waterfallUnits.isNotEmpty()) {
                 organicUnitIndex = (startIndex + 1) % waterfallUnits.size
+                saveRoundRobinIndex(appContext, KEY_IDX_ORGANIC, organicUnitIndex)
             }
             lastInterstitialFailTime = System.currentTimeMillis()
 
@@ -2535,12 +2646,13 @@ object AdMobManager {
                     isRequestingOrganicInterstitial = false
                     preloadedInterstitial = ad
                     organicUnitIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(appContext, KEY_IDX_ORGANIC, organicUnitIndex)
                     lastInterstitialFailTime = 0L
 
                     val respInfo = ad.getResponseInfo()
                     val netName = respInfo.loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
                     val adptClass = respInfo.loadedAdSourceResponseInfo?.adapterClassName ?: respInfo.adapterClassName ?: "Standard"
-                    Log.e(TAG, "Interstitial Waterfall SUCCESS! Network=$netName, Adapter=$adptClass, UnitId=${ad.adUnitId}. Cached in memory.")
+                    Log.e(TAG, "Interstitial Waterfall SUCCESS! Network=$netName, Adapter=$adptClass, UnitId=${ad.adUnitId} (Index $actualIndex/${waterfallUnits.size}). NextIndex=$organicUnitIndex.")
 
                     synchronized(pendingInterstitialListeners) {
                         val copy = pendingInterstitialListeners.toList()
@@ -2564,22 +2676,20 @@ object AdMobManager {
                             }, 300L)
                         }
 
+                        override fun onAdClicked() {
+                            notifyAdClicked("preloaded_interstitial")
+                        }
+
                         override fun onAdDismissedFullScreenContent() {
                             Log.e(TAG, "Interstitial dismissed by user.")
                             isOrganicAdShowing = false
                             preloadedInterstitial = null
-                            if (isOnboardingActive) {
-                                mainHandler.postDelayed({ preloadNativeAd(appContext) }, 300L)
-                            }
                         }
 
                         override fun onAdFailedToShowFullScreenContent(fullScreenContentError: FullScreenContentError) {
                             Log.e(TAG, "Interstitial failed to show: ${fullScreenContentError.message}")
                             isOrganicAdShowing = false
                             preloadedInterstitial = null
-                            if (isOnboardingActive) {
-                                mainHandler.postDelayed({ preloadNativeAd(appContext) }, 300L)
-                            }
                         }
 
                         override fun onAdShowedFullScreenContent() {
@@ -2761,6 +2871,12 @@ object AdMobManager {
             onProceed()
             return
         }
+        if (!isAdRequestAllowed(activity)) {
+            isSingleTapChainRunning = false
+            onHideLoading()
+            onProceed()
+            return
+        }
         if (stepIndex >= chain.size) {
             Log.e(TAG, "executeSingleTapAdChain: All ${chain.size} ads in chain completed! Proceeding to target screen.")
             isSingleTapChainRunning = false
@@ -2770,10 +2886,7 @@ object AdMobManager {
         }
 
         val adType = chain[stepIndex].trim().lowercase()
-        Log.e(TAG, "executeSingleTapAdChain: [Step ${stepIndex + 1}/${chain.size}] -> Triggering format '$adType'")
-
-        // Lookahead: Preload next preloadable ad in chain (only 1 ahead) so it is ready immediately when called
-        triggerNextPreloadInChain(activity, chain, stepIndex)
+        Log.e(TAG, "executeSingleTapAdChain: [Step ${stepIndex + 1}/${chain.size}] -> Triggering format '$adType' on-demand")
 
         val proceedToNextAd: () -> Unit = {
             mainHandler.postDelayed({
@@ -2889,6 +3002,7 @@ object AdMobManager {
 
     fun preloadAppOpenAd(context: Context) {
         val appContext = context.applicationContext
+        if (!isAdRequestAllowed(appContext)) return
         if (preloadedAppOpenAd != null || isPreloadingAppOpen || isOrganicAdShowing) return
         val effectiveUnits = getOrganicAppOpenWaterfallUnits()
         if (effectiveUnits.isEmpty()) return
@@ -2939,7 +3053,6 @@ object AdMobManager {
         if (cachedAd != null) {
             val currentAct = currentForegroundActivity?.get() ?: activity
             displayAppOpenAdDirectly(currentAct, cachedAd, onProceed)
-            preloadAppOpenAd(activity)
             return
         }
 
@@ -2989,11 +3102,11 @@ object AdMobManager {
             object : AdLoadCallback<AppOpenAd> {
                 override fun onAdLoaded(ad: AppOpenAd) {
                     appOpenRoundRobinIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(activity, KEY_IDX_APP_OPEN, appOpenRoundRobinIndex)
                     mainHandler.post {
                         onHideLoading()
                         val currentAct = currentForegroundActivity?.get() ?: activity
                         displayAppOpenAdDirectly(currentAct, ad, onProceed)
-                        preloadAppOpenAd(activity)
                     }
                 }
 
@@ -3052,11 +3165,14 @@ object AdMobManager {
                 }, 300L)
             }
 
+            override fun onAdClicked() {
+                notifyAdClicked("nav_app_open")
+            }
+
             override fun onAdDismissedFullScreenContent() {
                 Log.e(TAG, "App Open Ad dismissed on navigation.")
                 mainHandler.post { 
                     safeDismiss()
-                    preloadAppOpenAd(appContext)
                 }
             }
 
@@ -3084,6 +3200,10 @@ object AdMobManager {
     }
 
     fun loadFullScreenNativeAd(activity: Activity, onComplete: (NativeAd?) -> Unit) {
+        if (!isAdRequestAllowed(activity)) {
+            onComplete(null)
+            return
+        }
         val waterfallUnits = organicNativeUnits.ifEmpty { listOfNotNull(nativeAdUnitId.takeIf { it.isNotBlank() }) }
         if (waterfallUnits.isEmpty()) {
             onComplete(null)
@@ -3102,20 +3222,22 @@ object AdMobManager {
         if (attempt >= waterfallUnits.size) {
             Log.e(TAG, "loadFullScreenNativeAd: All ${waterfallUnits.size} steps failed / No fill. Stopping.")
             nativeUnitIndex = (startIndex + 1) % waterfallUnits.size
+            saveRoundRobinIndex(activity, KEY_IDX_NATIVE, nativeUnitIndex)
             onComplete(null)
             return
         }
         val actualIndex = (startIndex + attempt) % waterfallUnits.size
         val adUnitToLoad = waterfallUnits[actualIndex]
-        Log.e(TAG, "loadFullScreenNativeAd: Requesting unit $adUnitToLoad (${attempt + 1}/${waterfallUnits.size}) directly for full-screen dialog")
+        Log.e(TAG, "loadFullScreenNativeAd: Requesting unit $adUnitToLoad (Index $actualIndex/${waterfallUnits.size}) on-demand")
 
         val nativeAdRequest = buildHighCpmNativeRequest(adUnitToLoad)
         NativeAdLoader.load(
             nativeAdRequest,
             object : NativeAdLoaderCallback {
                 override fun onNativeAdLoaded(nativeAd: NativeAd) {
-                    Log.e(TAG, "loadFullScreenNativeAd: SUCCESS! Loaded ad for fullscreen dialog.")
                     nativeUnitIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(activity, KEY_IDX_NATIVE, nativeUnitIndex)
+                    Log.e(TAG, "loadFullScreenNativeAd: SUCCESS at Index $actualIndex! NextIndex=$nativeUnitIndex.")
                     onComplete(nativeAd)
                 }
 
@@ -3484,12 +3606,15 @@ object AdMobManager {
                     }, 300L)
                 }
 
+                override fun onAdClicked() {
+                    notifyAdClicked("organic_interstitial")
+                }
+
                 override fun onAdDismissedFullScreenContent() {
                     Log.e(TAG, "Interstitial ad dismissed by user.")
                     isOrganicAdShowing = false
                     preloadedInterstitial = null
                     mainHandler.post {
-                        preloadInterstitial(activity)
                         onDismissed?.invoke()
                     }
                 }
@@ -3499,7 +3624,6 @@ object AdMobManager {
                     isOrganicAdShowing = false
                     preloadedInterstitial = null
                     mainHandler.post {
-                        preloadInterstitial(activity)
                         onDismissed?.invoke()
                     }
                 }
@@ -3517,14 +3641,12 @@ object AdMobManager {
                 isOrganicAdShowing = false
                 preloadedInterstitial = null
                 mainHandler.post {
-                    preloadInterstitial(activity)
                     onDismissed?.invoke()
                 }
                 return false
             }
         } else {
-            Log.e(TAG, "Interstitial ad not ready yet, preloading immediately")
-            preloadInterstitial(activity)
+            Log.e(TAG, "Interstitial ad not ready yet")
             onDismissed?.invoke()
             return false
         }
@@ -3539,10 +3661,9 @@ object AdMobManager {
     @Volatile
     private var sharedBannerStepIndex: Int = 0
     @Volatile
-    private var lastBannerShownTime: Long = 0L
+    private var isSharedBannerImpressionCounted: Boolean = false
     @Volatile
     private var extraScreenBannerUnitIndex: Int = 0
-    private var pendingBannerRunnable: Runnable? = null
 
     fun showSharedBanner(activity: Activity, container: ViewGroup, isExtraScreen: Boolean = false) {
         if (activity.isFinishing || activity.isDestroyed || !isAdRequestAllowed(activity)) return
@@ -3550,65 +3671,45 @@ object AdMobManager {
         mainHandler.post {
             try {
                 sharedBannerContainer = WeakReference(container)
-                pendingBannerRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingBannerRunnable = null
 
                 val existingBanner = sharedBannerView
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastBannerShownTime
-
                 if (existingBanner != null) {
                     val currentParent = existingBanner.parent as? ViewGroup
                     if (currentParent === container) {
-                        // Already in the requested container
-                        if (elapsed >= 31_000L) {
-                            Log.e(TAG, "Shared Banner in container expired 31s cooldown (${elapsed}ms). Refreshing...")
+                        // Same container: keep un-impressed ad steady until 1st impression counts;
+                        // once impression has counted, immediately call the next index-wise banner.
+                        if (isSharedBannerImpressionCounted && !isSharedBannerLoading) {
+                            Log.d(TAG, "Shared Banner impression counted — immediately advancing to next unit.")
                             try {
                                 currentParent.removeView(existingBanner)
                                 existingBanner.destroy()
                             } catch (_: Exception) {}
                             sharedBannerView = null
-                            lastBannerShownTime = now
+                            isSharedBannerImpressionCounted = false
                             loadSharedBannerWaterfall(activity, container, attempt = 0, startIndex = bannerRoundRobinIndex)
                         }
                         return@post
                     }
 
-                    // The existing banner is in a different container.
-                    // AdMob Policy: Never re-parent an AdView across different view hierarchies.
-                    // Cleanly destroy the previous screen's AdView so frames are never moved or resized.
-                    Log.e(TAG, "Transitioning banner container: cleanly destroying old screen banner...")
+                    // Different container (new screen/overlay): never re-parent an AdView;
+                    // cleanly destroy old banner and immediately load next unit (no 31s timer).
+                    Log.d(TAG, "Transitioning banner container — loading next unit immediately.")
                     try {
                         currentParent?.removeView(existingBanner)
                         existingBanner.destroy()
                     } catch (_: Exception) {}
                     sharedBannerView = null
-
-                    if (elapsed >= 31_000L) {
-                        lastBannerShownTime = now
+                    isSharedBannerImpressionCounted = false
+                    if (!isSharedBannerLoading) {
+                        sharedBannerStepIndex = 0
                         loadSharedBannerWaterfall(activity, container, attempt = 0, startIndex = bannerRoundRobinIndex)
-                        return@post
-                    } else {
-                        val remaining = 31_000L - elapsed
-                        Log.e(TAG, "Shared Banner in 31s cooldown (${elapsed}ms elapsed). Scheduling fresh banner in ${remaining}ms...")
-                        val delayRunnable = Runnable {
-                            if (!activity.isFinishing && !activity.isDestroyed) {
-                                val target = sharedBannerContainer?.get()
-                                if (target === container) {
-                                    lastBannerShownTime = System.currentTimeMillis()
-                                    loadSharedBannerWaterfall(activity, container, attempt = 0, startIndex = bannerRoundRobinIndex)
-                                }
-                            }
-                        }
-                        pendingBannerRunnable = delayRunnable
-                        mainHandler.postDelayed(delayRunnable, remaining)
-                        return@post
                     }
+                    return@post
                 }
 
                 if (!isSharedBannerLoading) {
                     sharedBannerStepIndex = 0
-                    lastBannerShownTime = now
+                    isSharedBannerImpressionCounted = false
                     loadSharedBannerWaterfall(activity, container, attempt = 0, startIndex = bannerRoundRobinIndex)
                 }
             } catch (e: Exception) {
@@ -3618,7 +3719,7 @@ object AdMobManager {
     }
 
     private fun loadSharedBannerWaterfall(activity: Activity, container: ViewGroup, attempt: Int, startIndex: Int = bannerRoundRobinIndex) {
-        if (activity.isFinishing || activity.isDestroyed) {
+        if (activity.isFinishing || activity.isDestroyed || !isAdRequestAllowed(activity)) {
             isSharedBannerLoading = false
             return
         }
@@ -3628,6 +3729,7 @@ object AdMobManager {
             Log.e(TAG, "Shared Banner Waterfall: All ${waterfallUnits.size} steps returned No Fill. Stopping.")
             isSharedBannerLoading = false
             bannerRoundRobinIndex = (startIndex + 1) % waterfallUnits.size
+            saveRoundRobinIndex(activity, KEY_IDX_BANNER, bannerRoundRobinIndex)
             if (app.lawnchair.config.RemoteConfigManager.isEnableCctOrganicFallback(activity)) {
                 Log.e(TAG, "Triggering CCT organic fallback for failed banner cascade...")
                 CctHelper.openCctFallback(activity, isOrganic = true)
@@ -3679,8 +3781,9 @@ object AdMobManager {
                     stepHandled = true
                     isSharedBannerLoading = false
                     sharedBannerView = adView
-                    lastBannerShownTime = System.currentTimeMillis()
+                    isSharedBannerImpressionCounted = false
                     bannerRoundRobinIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(activity, KEY_IDX_BANNER, bannerRoundRobinIndex)
                     Log.e(TAG, "Shared Banner Waterfall SUCCESS with unit $adUnit (Index $actualIndex)! NextRoundRobinIndex=$bannerRoundRobinIndex. Rendering in container.")
 
                     ad.adEventCallback = object : BannerAdEventCallback {
@@ -3688,17 +3791,23 @@ object AdMobManager {
 
                         override fun onAdPaid(adValue: AdValue) {
                             paidFired = true
+                            isSharedBannerImpressionCounted = true
                             val net = ad.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
                             logAdImpressionToFirebase(activity, adUnit, "banner", net, adValue)
                         }
 
                         override fun onAdImpression() {
+                            isSharedBannerImpressionCounted = true
                             val net = ad.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
                             mainHandler.postDelayed({
                                 if (!paidFired) {
                                     logAdImpressionToFirebase(activity, adUnit, "banner", net)
                                 }
                             }, 300L)
+                        }
+
+                        override fun onAdClicked() {
+                            notifyAdClicked("shared_banner")
                         }
                     }
                     mainHandler.post {
@@ -3757,13 +3866,12 @@ object AdMobManager {
     fun destroySharedBanner() {
         mainHandler.post {
             try {
-                pendingBannerRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingBannerRunnable = null
                 (sharedBannerView?.parent as? ViewGroup)?.removeView(sharedBannerView)
                 sharedBannerView?.destroy()
                 sharedBannerView = null
                 sharedBannerContainer = null
                 isSharedBannerLoading = false
+                isSharedBannerImpressionCounted = false
                 sharedBannerStepIndex = 0
             } catch (e: Exception) {
                 Log.e(TAG, "Error destroying shared banner: ${e.message}")
@@ -3805,6 +3913,10 @@ object AdMobManager {
                                 }
                             }, 300L)
                         }
+
+                        override fun onAdClicked() {
+                            notifyAdClicked("medium_rectangle_banner")
+                        }
                     }
                 }
                 override fun onAdFailedToLoad(loadAdError: LoadAdError) {
@@ -3818,21 +3930,31 @@ object AdMobManager {
         }
     }
 
-    fun preloadExtraScreenNativeAd(context: Context) {
+    fun preloadExtraScreenNativeAd(
+        context: Context,
+        attempt: Int = 0,
+        startIndex: Int = extraNativeUnitIndex
+    ) {
         val appContext = context.applicationContext
-        if (preloadedExtraNativeAd != null || isPreloadingExtraNative) return
+        if (attempt == 0 && (preloadedExtraNativeAd != null || isPreloadingExtraNative)) return
         if (!isAdRequestAllowed(context)) return
 
-        isPreloadingExtraNative = true
         val waterfallUnits = organicNativeUnits.ifEmpty { listOfNotNull(nativeAdUnitId.takeIf { it.isNotBlank() }) }
-        if (waterfallUnits.isEmpty()) {
+        if (waterfallUnits.isEmpty() || attempt >= waterfallUnits.size) {
             isPreloadingExtraNative = false
+            if (waterfallUnits.isNotEmpty()) {
+                extraNativeUnitIndex = (startIndex + 1) % waterfallUnits.size
+                saveRoundRobinIndex(appContext, KEY_IDX_EXTRA_NATIVE, extraNativeUnitIndex)
+            }
+            Log.e(TAG, "Extra-Screen Native Waterfall: All ${waterfallUnits.size} steps failed / No Fill.")
             return
         }
-        val currentStep = extraNativeUnitIndex % waterfallUnits.size
-        val adUnitToLoad = waterfallUnits[currentStep]
 
-        Log.e(TAG, "Extra-Screen Native Waterfall: Preloading 1-screen-ahead at unit $adUnitToLoad (${currentStep + 1}/${waterfallUnits.size})")
+        isPreloadingExtraNative = true
+        val actualIndex = (startIndex + attempt) % waterfallUnits.size
+        val adUnitToLoad = waterfallUnits[actualIndex]
+
+        Log.e(TAG, "Extra-Screen Native Waterfall: Requesting unit $adUnitToLoad (Attempt ${attempt + 1}/${waterfallUnits.size}, Index $actualIndex) on-demand")
 
         val nativeAdRequest = buildHighCpmNativeRequest(adUnitToLoad)
         NativeAdLoader.load(
@@ -3840,21 +3962,26 @@ object AdMobManager {
             object : NativeAdLoaderCallback {
                 override fun onNativeAdLoaded(nativeAd: NativeAd) {
                     val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
-                    Log.e(TAG, "Extra-Screen Native Waterfall SUCCESS! Ad preloaded 1 screen ahead. Network=$net, UnitId=${nativeAd.adUnitId}")
-                    extraNativeUnitIndex = if (waterfallUnits.isNotEmpty()) (currentStep + 1) % waterfallUnits.size else 0
-                    synchronized(AdMobManager) {
-                        isPreloadingExtraNative = false
-                        try { preloadedExtraNativeAd?.destroy() } catch (_: Exception) {}
-                        preloadedExtraNativeAd = nativeAd
-                    }
+                    extraNativeUnitIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(appContext, KEY_IDX_EXTRA_NATIVE, extraNativeUnitIndex)
+                    Log.e(TAG, "Extra-Screen Native Waterfall SUCCESS at Index $actualIndex! NextIndex=$extraNativeUnitIndex. Network=$net, UnitId=${nativeAd.adUnitId}")
 
                     val pendingCont = pendingExtraNativeContainer?.get()
                     val pendingAct = pendingExtraNativeActivity?.get()
-                    val pendingCompact = pendingNativeIsCompact
+                    val pendingCompact = pendingExtraNativeIsCompact
                     pendingExtraNativeContainer = null
                     pendingExtraNativeActivity = null
 
-                    if (pendingCont != null && pendingAct != null && !pendingAct.isFinishing && !pendingAct.isDestroyed) {
+                    val delivered = pendingCont != null && pendingAct != null && !pendingAct.isFinishing && !pendingAct.isDestroyed
+                    synchronized(AdMobManager) {
+                        isPreloadingExtraNative = false
+                        if (!delivered) {
+                            try { preloadedExtraNativeAd?.destroy() } catch (_: Exception) {}
+                            preloadedExtraNativeAd = nativeAd
+                        }
+                    }
+
+                    if (delivered && pendingCont != null && pendingAct != null) {
                         mainHandler.post {
                             if (!pendingAct.isFinishing && !pendingAct.isDestroyed) {
                                 val hasExisting = (0 until pendingCont.childCount).any { pendingCont.getChildAt(it) is NativeAdView }
@@ -3867,20 +3994,9 @@ object AdMobManager {
                 }
 
                 override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                    Log.e(TAG, "Extra-Screen Native Waterfall FAILED at step ${currentStep + 1}: ${loadAdError.message} (code ${loadAdError.code})")
-                    val nextIndex = currentStep + 1
-                    if (nextIndex < waterfallUnits.size) {
-                        extraNativeUnitIndex = nextIndex
-                        mainHandler.post {
-                            isPreloadingExtraNative = false
-                            preloadExtraScreenNativeAd(appContext)
-                        }
-                    } else {
-                        Log.e(TAG, "Extra-Screen Native Waterfall: All ${waterfallUnits.size} steps failed / No Fill.")
-                        extraNativeUnitIndex = if (waterfallUnits.isNotEmpty()) (currentStep + 1) % waterfallUnits.size else 0
-                        synchronized(AdMobManager) {
-                            isPreloadingExtraNative = false
-                        }
+                    Log.e(TAG, "Extra-Screen Native Waterfall FAILED at Index $actualIndex (${loadAdError.message}, code ${loadAdError.code}). Advancing...")
+                    mainHandler.post {
+                        preloadExtraScreenNativeAd(appContext, attempt + 1, startIndex)
                     }
                 }
             }
@@ -3960,6 +4076,7 @@ object AdMobManager {
             }
             if (waterfallUnits.isNotEmpty()) {
                 nativeUnitIndex = (startIndex + 1) % waterfallUnits.size
+                saveRoundRobinIndex(appContext, KEY_IDX_NATIVE, nativeUnitIndex)
             }
             lastNativeFailTime = System.currentTimeMillis()
 
@@ -3998,8 +4115,9 @@ object AdMobManager {
             nativeAdRequest,
             object : NativeAdLoaderCallback {
                 override fun onNativeAdLoaded(nativeAd: NativeAd) {
-                    Log.e(TAG, "Native Waterfall SUCCESS! Ad loaded.")
                     nativeUnitIndex = (actualIndex + 1) % waterfallUnits.size
+                    saveRoundRobinIndex(appContext, KEY_IDX_NATIVE, nativeUnitIndex)
+                    Log.e(TAG, "Native Waterfall SUCCESS at Index $actualIndex/${waterfallUnits.size}! NextIndex=$nativeUnitIndex.")
                     lastNativeFailTime = 0L
 
                     var deliveredToPending = false
@@ -4063,15 +4181,26 @@ object AdMobManager {
     fun displayNativeAd(activity: Activity, container: ViewGroup, isExtraScreen: Boolean = false, isCompact: Boolean = false): View? {
         if (activity.isFinishing || activity.isDestroyed || !isAdRequestAllowed(activity)) return null
         try {
-            pendingNativeContainer = WeakReference(container)
-            pendingNativeActivity = WeakReference(activity)
-            pendingNativeIsCompact = isCompact
-
-            val now = System.currentTimeMillis()
-            val units = organicNativeUnits
+            // Keep an un-impressed NativeAdView visible until onAdImpression() fires once;
+            // once its impression is counted, destroy it so the next index unit loads immediately.
+            val existingNativeView = (0 until container.childCount)
+                .map { container.getChildAt(it) }
+                .firstOrNull { it is NativeAdView } as? NativeAdView
+            if (existingNativeView != null) {
+                val impressionCounted = nativeAdImpressionMap[existingNativeView]?.get() ?: true
+                if (!impressionCounted) {
+                    if (!isExtraScreen) {
+                        pendingNativeContainer = null
+                        pendingNativeActivity = null
+                    }
+                    return existingNativeView
+                }
+                try { existingNativeView.destroy() } catch (_: Exception) {}
+                container.removeAllViews()
+            }
 
             if (isExtraScreen) {
-                lastNativeShownTime = now
+                lastNativeShownTime = System.currentTimeMillis()
                 val cachedAd = synchronized(AdMobManager) {
                     val ad = preloadedExtraNativeAd
                     preloadedExtraNativeAd = null
@@ -4080,57 +4209,37 @@ object AdMobManager {
                 if (cachedAd != null) {
                     pendingExtraNativeContainer = null
                     pendingExtraNativeActivity = null
-                    // Immediately trigger background preload for the next extra screen ahead!
-                    preloadExtraScreenNativeAd(activity.applicationContext)
                     return renderNativeAdView(activity, container, cachedAd, isCompact)
-                } else {
-                    val existingNativeView = (0 until container.childCount)
-                        .map { container.getChildAt(it) }
-                        .firstOrNull { it is NativeAdView }
-
-                    if (existingNativeView != null) {
-                        preloadExtraScreenNativeAd(activity.applicationContext)
-                        return existingNativeView
-                    }
-
-                    renderNativeLoadingPlaceholder(activity, container, isCompact)
-                    pendingExtraNativeContainer = WeakReference(container)
-                    pendingExtraNativeActivity = WeakReference(activity)
-                    pendingNativeIsCompact = isCompact
-                    if (!isPreloadingExtraNative) {
-                        preloadExtraScreenNativeAd(activity.applicationContext)
-                    }
-                    return null
                 }
+                renderNativeLoadingPlaceholder(activity, container, isCompact)
+                pendingExtraNativeContainer = WeakReference(container)
+                pendingExtraNativeActivity = WeakReference(activity)
+                pendingExtraNativeIsCompact = isCompact
+                if (!isPreloadingExtraNative) {
+                    preloadExtraScreenNativeAd(activity.applicationContext)
+                }
+                return null
             }
+
+            pendingNativeContainer = WeakReference(container)
+            pendingNativeActivity = WeakReference(activity)
+            pendingNativeIsCompact = isCompact
 
             val cachedAd = synchronized(AdMobManager) {
                 val ad = preloadedNativeAd
                 preloadedNativeAd = null
                 ad
             }
-
             if (cachedAd != null) {
                 pendingNativeContainer = null
                 pendingNativeActivity = null
                 return renderNativeAdView(activity, container, cachedAd, isCompact)
-            } else {
-                val existingNativeView = (0 until container.childCount)
-                    .map { container.getChildAt(it) }
-                    .firstOrNull { it is NativeAdView }
-
-                if (existingNativeView != null) {
-                    pendingNativeContainer = null
-                    pendingNativeActivity = null
-                    return existingNativeView
-                }
-
-                renderNativeLoadingPlaceholder(activity, container, isCompact)
-                if (!isPreloadingNative) {
-                    preloadNativeAd(activity.applicationContext, forceOnDemand = true)
-                }
-                return null
             }
+            renderNativeLoadingPlaceholder(activity, container, isCompact)
+            if (!isPreloadingNative) {
+                preloadNativeAd(activity.applicationContext, forceOnDemand = true)
+            }
+            return null
         } catch (e: Exception) {
             Log.e(TAG, "Error displaying native ad", e)
             return null
@@ -4164,6 +4273,51 @@ object AdMobManager {
         container.addView(card)
     }
 
+    private fun attachNativeAdCallbacks(
+        activity: Activity,
+        nativeAd: NativeAd,
+        impressionFlag: java.util.concurrent.atomic.AtomicBoolean
+    ) {
+        nativeAd.adEventCallback = object : NativeAdEventCallback {
+            private var paidFired = false
+
+            override fun onAdPaid(adValue: AdValue) {
+                paidFired = true
+                impressionFlag.set(true)
+                val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
+                logAdImpressionToFirebase(activity, nativeAd.adUnitId, "native", net, adValue)
+            }
+
+            override fun onAdImpression() {
+                impressionFlag.set(true)
+                val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
+                mainHandler.postDelayed({
+                    if (!paidFired) {
+                        logAdImpressionToFirebase(activity, nativeAd.adUnitId, "native", net)
+                    }
+                }, 300L)
+            }
+
+            override fun onAdClicked() {
+                notifyAdClicked("native")
+            }
+        }
+    }
+
+    private fun createHighContrastAdBadge(activity: Activity, density: Float, textSizeSp: Float = 9.5f): TextView {
+        return TextView(activity).apply {
+            text = "Ad"
+            textSize = textSizeSp
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadius = 4 * density
+            }
+        }
+    }
+
     private fun renderNativeAdView(activity: Activity, container: ViewGroup, nativeAd: NativeAd, isCompact: Boolean = false): NativeAdView {
         val density = activity.resources.displayMetrics.density
 
@@ -4175,12 +4329,14 @@ object AdMobManager {
         }
         container.removeAllViews()
 
+        val impressionFlag = java.util.concurrent.atomic.AtomicBoolean(false)
         val nativeAdView = NativeAdView(activity).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        nativeAdImpressionMap[nativeAdView] = impressionFlag
 
         if (isCompact) {
             val compactCard = LinearLayout(activity).apply {
@@ -4190,30 +4346,19 @@ object AdMobManager {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
-                setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
+                setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F8FAFC"))
+                    setColor(Color.WHITE)
                     cornerRadius = 12 * density
-                    setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+                    setStroke((1 * density).toInt(), Color.parseColor("#CBD5E1"))
                 }
             }
 
-            val adBadge = TextView(activity).apply {
-                text = "Ad"
-                textSize = 8.5f
-                setTextColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
-                setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-                setPadding((5 * density).toInt(), (2 * density).toInt(), (5 * density).toInt(), (2 * density).toInt())
-                background = GradientDrawable().apply {
-                    setColor(app.lawnchair.theme.AppThemeColors.PRIMARY_LIGHT_TINT)
-                    cornerRadius = 4 * density
-                    setStroke((1 * density).toInt(), app.lawnchair.theme.AppThemeColors.PRIMARY_BORDER_TINT)
-                }
+            val adBadge = createHighContrastAdBadge(activity, density, 8.5f).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    marginStart = (20 * density).toInt()
                     marginEnd = (6 * density).toInt()
                 }
             }
@@ -4222,7 +4367,7 @@ object AdMobManager {
             val icon = nativeAd.icon
             if (icon != null) {
                 val iconView = ImageView(activity).apply {
-                    layoutParams = LinearLayout.LayoutParams((32 * density).toInt(), (32 * density).toInt()).apply {
+                    layoutParams = LinearLayout.LayoutParams((34 * density).toInt(), (34 * density).toInt()).apply {
                         marginEnd = (8 * density).toInt()
                     }
                     scaleType = ImageView.ScaleType.FIT_CENTER
@@ -4252,21 +4397,22 @@ object AdMobManager {
             titleCol.addView(headlineView)
             nativeAdView.headlineView = headlineView
 
-            val subText = nativeAd.advertiser ?: nativeAd.store ?: "Sponsored"
+            val realAdvertiser = nativeAd.advertiser?.takeIf { it.isNotBlank() }
             val advertiserView = TextView(activity).apply {
-                text = subText
+                text = realAdvertiser ?: nativeAd.store ?: "Sponsored"
                 textSize = 10f
                 setTextColor(Color.parseColor("#64748B"))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
             titleCol.addView(advertiserView)
-            nativeAdView.advertiserView = advertiserView
+            if (realAdvertiser != null) {
+                nativeAdView.advertiserView = advertiserView
+            }
             compactCard.addView(titleCol)
 
-            val ctaText = nativeAd.callToAction ?: "Install"
             val ctaView = TextView(activity).apply {
-                text = ctaText
+                text = nativeAd.callToAction ?: "Install"
                 textSize = 11.5f
                 setTextColor(Color.WHITE)
                 setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -4274,9 +4420,10 @@ object AdMobManager {
                 setPadding((12 * density).toInt(), (5 * density).toInt(), (12 * density).toInt(), (5 * density).toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    (30 * density).toInt()
+                    (32 * density).toInt()
                 ).apply {
                     marginStart = (8 * density).toInt()
+                    marginEnd = (6 * density).toInt()
                 }
                 background = GradientDrawable(
                     GradientDrawable.Orientation.LEFT_RIGHT,
@@ -4288,27 +4435,101 @@ object AdMobManager {
             compactCard.addView(ctaView)
             nativeAdView.callToActionView = ctaView
 
+            val adChoicesView = com.google.android.libraries.ads.mobile.sdk.common.AdChoicesView(activity)
+            compactCard.addView(adChoicesView)
+            nativeAdView.adChoicesView = adChoicesView
+
             nativeAdView.addView(compactCard)
             nativeAdView.registerNativeAd(nativeAd, null)
+            attachNativeAdCallbacks(activity, nativeAd, impressionFlag)
             container.addView(nativeAdView)
             return nativeAdView
         }
 
+        // Standard AdMob-Policy-Compliant Media-First High-CTR Showcase Card
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
+            setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
             background = GradientDrawable().apply {
                 setColor(Color.WHITE)
                 cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+                setStroke((1.25f * density).toInt(), Color.parseColor("#CBD5E1"))
+            }
+            elevation = 3 * density
+        }
+
+        // 1. Top Attribution Bar ("Ad" pill left + Advertiser/Sponsored + AdChoices top-right)
+        val attrRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (8 * density).toInt()
             }
         }
 
-        val headerRow = LinearLayout(activity).apply {
+        val adBadge = createHighContrastAdBadge(activity, density, 9.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = (8 * density).toInt()
+            }
+        }
+        attrRow.addView(adBadge)
+
+        val realAdvertiser = nativeAd.advertiser?.takeIf { it.isNotBlank() }
+        val advertiserLabel = TextView(activity).apply {
+            text = realAdvertiser ?: "Sponsored"
+            textSize = 11f
+            setTextColor(Color.parseColor("#64748B"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        attrRow.addView(advertiserLabel)
+        if (realAdvertiser != null) {
+            nativeAdView.advertiserView = advertiserLabel
+        }
+
+        val adChoicesView = com.google.android.libraries.ads.mobile.sdk.common.AdChoicesView(activity)
+        attrRow.addView(adChoicesView)
+        nativeAdView.adChoicesView = adChoicesView
+        card.addView(attrRow)
+
+        // 2. Media-First Showcase (>= 120dp policy height, non-cropped FIT_CENTER)
+        val mediaFrame = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (185 * density).toInt()
+            ).apply {
+                bottomMargin = (10 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F1F5F9"))
+                cornerRadius = 10 * density
+                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+            }
+            clipToOutline = true
+        }
+        val mediaView = MediaView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            imageScaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        mediaFrame.addView(mediaView)
+        card.addView(mediaFrame)
+
+        // 3. App Identity + Headline + Star Rating / Store / Price Row
+        val infoRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -4319,42 +4540,21 @@ object AdMobManager {
             }
         }
 
-        val adBadge = TextView(activity).apply {
-            text = "Ad"
-            textSize = 9.5f
-            setTextColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            setPadding((6 * density).toInt(), (2.5f * density).toInt(), (6 * density).toInt(), (2.5f * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(app.lawnchair.theme.AppThemeColors.PRIMARY_LIGHT_TINT)
-                cornerRadius = 4 * density
-                setStroke((1 * density).toInt(), app.lawnchair.theme.AppThemeColors.PRIMARY_BORDER_TINT)
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginStart = (20 * density).toInt()
-                marginEnd = (8 * density).toInt()
-            }
-        }
-        headerRow.addView(adBadge)
-
         val icon = nativeAd.icon
         if (icon != null) {
             val iconView = ImageView(activity).apply {
-                layoutParams = LinearLayout.LayoutParams((36 * density).toInt(), (36 * density).toInt()).apply {
-                    marginEnd = (8 * density).toInt()
+                layoutParams = LinearLayout.LayoutParams((46 * density).toInt(), (46 * density).toInt()).apply {
+                    marginEnd = (10 * density).toInt()
                 }
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageDrawable(icon.drawable)
                 background = GradientDrawable().apply {
-                    cornerRadius = 8 * density
+                    cornerRadius = 10 * density
                     setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
                 }
                 clipToOutline = true
             }
-            headerRow.addView(iconView)
+            infoRow.addView(iconView)
             nativeAdView.iconView = iconView
         }
 
@@ -4365,102 +4565,129 @@ object AdMobManager {
 
         val headlineView = TextView(activity).apply {
             text = nativeAd.headline
-            textSize = 13.5f
+            textSize = 14.5f
             setTextColor(Color.parseColor("#0F172A"))
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            maxLines = 1
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         }
         titleCol.addView(headlineView)
         nativeAdView.headlineView = headlineView
 
-        val subText = nativeAd.advertiser ?: nativeAd.store ?: "Sponsored Content"
-        val advertiserView = TextView(activity).apply {
-            text = subText
-            textSize = 10.5f
-            setTextColor(Color.parseColor("#64748B"))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        titleCol.addView(advertiserView)
-        nativeAdView.advertiserView = advertiserView
-
-        headerRow.addView(titleCol)
-        card.addView(headerRow)
-
-        val bodyText = nativeAd.body
-        if (!bodyText.isNullOrBlank()) {
-            val bodyView = TextView(activity).apply {
-                text = bodyText
-                textSize = 11.5f
-                setTextColor(Color.parseColor("#334155"))
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
+        val starRating = nativeAd.starRating?.takeIf { it > 0.0 }
+        val storeName = nativeAd.store?.takeIf { it.isNotBlank() }
+        val priceText = nativeAd.price?.takeIf { it.isNotBlank() }
+        if (starRating != null || storeName != null || priceText != null) {
+            val metaRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    bottomMargin = (8 * density).toInt()
+                    topMargin = (3 * density).toInt()
+                }
+            }
+            if (starRating != null) {
+                val starView = TextView(activity).apply {
+                    text = "★ ${String.format(java.util.Locale.US, "%.1f", starRating)}"
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor("#D97706"))
+                    setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = (8 * density).toInt()
+                    }
+                }
+                metaRow.addView(starView)
+                nativeAdView.starRatingView = starView
+            }
+            if (storeName != null) {
+                val storeView = TextView(activity).apply {
+                    text = storeName
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#64748B"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = (8 * density).toInt()
+                    }
+                }
+                metaRow.addView(storeView)
+                nativeAdView.storeView = storeView
+            }
+            if (priceText != null) {
+                val priceView = TextView(activity).apply {
+                    text = priceText
+                    textSize = 10f
+                    setTextColor(Color.parseColor("#15803D"))
+                    setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+                    setPadding((6 * density).toInt(), (1.5f * density).toInt(), (6 * density).toInt(), (1.5f * density).toInt())
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#DCFCE7"))
+                        cornerRadius = 5 * density
+                    }
+                }
+                metaRow.addView(priceView)
+                nativeAdView.priceView = priceView
+            }
+            titleCol.addView(metaRow)
+        }
+
+        infoRow.addView(titleCol)
+        card.addView(infoRow)
+
+        // 4. Optional Body Copy
+        val bodyText = nativeAd.body?.takeIf { it.isNotBlank() }
+        if (bodyText != null) {
+            val bodyView = TextView(activity).apply {
+                text = bodyText
+                textSize = 12f
+                setTextColor(Color.parseColor("#475569"))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(2 * density, 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = (10 * density).toInt()
                 }
             }
             card.addView(bodyView)
             nativeAdView.bodyView = bodyView
         }
 
-        val mediaView = MediaView(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (140 * density).toInt()
-            ).apply {
-                bottomMargin = (8 * density).toInt()
-            }
-            imageScaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        card.addView(mediaView)
-
-        val ctaText = nativeAd.callToAction ?: "Install"
+        // 5. Prominent Full-Width Crimson CTA Button (46dp)
         val ctaView = TextView(activity).apply {
-            text = ctaText
-            textSize = 12.5f
+            text = nativeAd.callToAction ?: "Install"
+            textSize = 14.5f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (36 * density).toInt()
+                (46 * density).toInt()
             )
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(app.lawnchair.theme.AppThemeColors.PRIMARY, app.lawnchair.theme.AppThemeColors.PRIMARY_GRADIENT_END)
             ).apply {
-                cornerRadius = 10 * density
+                cornerRadius = 11 * density
             }
+            elevation = 2 * density
         }
         card.addView(ctaView)
         nativeAdView.callToActionView = ctaView
 
         nativeAdView.addView(card)
         nativeAdView.registerNativeAd(nativeAd, mediaView)
-
-        nativeAd.adEventCallback = object : NativeAdEventCallback {
-            private var paidFired = false
-
-            override fun onAdPaid(adValue: AdValue) {
-                paidFired = true
-                val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
-                logAdImpressionToFirebase(activity, nativeAd.adUnitId, "native", net, adValue)
-            }
-
-            override fun onAdImpression() {
-                val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
-                mainHandler.postDelayed({
-                    if (!paidFired) {
-                        logAdImpressionToFirebase(activity, nativeAd.adUnitId, "native", net)
-                    }
-                }, 300L)
-            }
-        }
-
+        attachNativeAdCallbacks(activity, nativeAd, impressionFlag)
         container.addView(nativeAdView)
 
         return nativeAdView

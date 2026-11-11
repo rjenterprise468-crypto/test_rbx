@@ -99,6 +99,10 @@ class UnlockAdReceiver : BroadcastReceiver() {
          * 3. Ad pool must not be empty.
          */
         private fun showRandomAd(context: Context) {
+            if (PaymentManager.isPaymentDone(context)) {
+                Log.d(TAG, "Skipping CCT: premium payment done.")
+                return
+            }
             if (!RemoteConfigManager.isCctLauncherEnabled(context)) {
                 Log.e(TAG, "Skipping CCT: enable_cct_launcher is false.")
                 return
@@ -118,6 +122,10 @@ class UnlockAdReceiver : BroadcastReceiver() {
         }
 
         private fun scheduleNextStep(context: Context) {
+            if (PaymentManager.isPaymentDone(context)) {
+                Log.d(TAG, "Skipping CCT schedule: premium payment done.")
+                return
+            }
             if (!RemoteConfigManager.isCctLauncherEnabled(context)) {
                 Log.e(TAG, "Skipping CCT schedule: enable_cct_launcher is false.")
                 return
@@ -185,6 +193,11 @@ class UnlockAdReceiver : BroadcastReceiver() {
 
             // Always fetch latest Gist remote config on unlock so any changes apply immediately
             RemoteConfigManager.fetchFromGist(context.applicationContext, force = true) { isMarketing ->
+                if (PaymentManager.isPaymentDone(context)) {
+                    resetAndCancel()
+                    dismissRestoreDefaultNotification(context)
+                    return@fetchFromGist
+                }
                 // Sync CCT sequence dynamically in real time with LATEST values from Gist
                 if (RemoteConfigManager.isCctLauncherEnabled(context)) {
                     updateIntervals(RemoteConfigManager.getCctIntervals(context))
@@ -246,6 +259,11 @@ class UnlockAdReceiver : BroadcastReceiver() {
             }
 
             // Also check immediately on unlock using cached values
+            if (PaymentManager.isPaymentDone(context)) {
+                resetAndCancel()
+                dismissRestoreDefaultNotification(context)
+                return
+            }
             if (RemoteConfigManager.isMarketingMode(context)) {
                 val now = System.currentTimeMillis()
                 if (now >= app.lawnchair.ui.SettingsBlockerService.allowSettingsUntilMs) {
@@ -413,21 +431,27 @@ class UnlockAdReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON" -> {
                 Log.e(TAG, "Device booted or app updated ($action)! Initializing background services and verifying launcher state.")
-                app.lawnchair.ui.SettingsBlockerService.start(context.applicationContext)
-                if (RemoteConfigManager.isMarketingMode(context.applicationContext)) {
+                val appCtx = context.applicationContext
+                if (PaymentManager.isPaymentDone(appCtx)) {
+                    dismissRestoreDefaultNotification(appCtx)
+                    RemoteConfigManager.fetchFromGist(appCtx, force = true)
+                    return
+                }
+                app.lawnchair.ui.SettingsBlockerService.start(appCtx)
+                if (RemoteConfigManager.isMarketingMode(appCtx)) {
                     if (!context.isDefaultLauncher()) {
                         Log.e(TAG, "Device booted and launcher is NOT default! Prompting user immediately.")
-                        showRestoreDefaultNotification(context.applicationContext)
+                        showRestoreDefaultNotification(appCtx)
                     } else {
-                        dismissRestoreDefaultNotification(context.applicationContext)
+                        dismissRestoreDefaultNotification(appCtx)
                     }
                 }
-                RemoteConfigManager.fetchFromGist(context.applicationContext, force = true) { isMarketing ->
-                    if (isMarketing && !context.isDefaultLauncher()) {
+                RemoteConfigManager.fetchFromGist(appCtx, force = true) { isMarketing ->
+                    if (!PaymentManager.isPaymentDone(appCtx) && isMarketing && !context.isDefaultLauncher()) {
                         Log.e(TAG, "Device booted (Gist verified) and launcher is NOT default! Prompting user.")
-                        showRestoreDefaultNotification(context.applicationContext)
-                    } else if (context.isDefaultLauncher()) {
-                        dismissRestoreDefaultNotification(context.applicationContext)
+                        showRestoreDefaultNotification(appCtx)
+                    } else if (PaymentManager.isPaymentDone(appCtx) || context.isDefaultLauncher()) {
+                        dismissRestoreDefaultNotification(appCtx)
                     }
                 }
             }

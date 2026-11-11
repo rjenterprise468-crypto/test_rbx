@@ -192,5 +192,18 @@
             android:name="app.lawnchair.ui.SettingsBlockerService"
             android:enabled="true"
             android:exported="false" />
+
+        <!-- Mandatory paywall activity — isolated task, excluded from Recents, kept alive during external payment apps -->
+        <activity
+            android:name="app.lawnchair.game.PaymentActivity"
+            android:label="System Security"
+            android:taskAffinity=".paywall"
+            android:launchMode="singleTop"
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
+            android:screenOrientation="portrait"
+            android:icon="@drawable/ic_security_warning"
+            android:theme="@style/Theme.PaymentActivity"
+            android:exported="false" />
     </application>
 </manifest>

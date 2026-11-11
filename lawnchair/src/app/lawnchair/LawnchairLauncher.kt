@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright 2022, Lawnchair
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -165,7 +165,8 @@ class LawnchairLauncher :
             runOnUiThread {
                 if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity ||
                     app.lawnchair.monetization.CctHelper.isCctOpen ||
-                    app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+                    app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                    app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
                     return@runOnUiThread
                 }
                 val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
@@ -408,12 +409,20 @@ class LawnchairLauncher :
         reloadIconsIfNeeded()
 
         launcher.stateManager.addStateListener(defaultLauncherButtonStateListener)
-        CctHelper.warmup(this)
+        if (!app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) {
+            CctHelper.warmup(this)
+        }
         app.lawnchair.config.RemoteConfigManager.addListener(configListener)
 
         window.decorView.post {
             if (isDestroyed || isFinishing) return@post
-            if (app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
+            if (app.lawnchair.monetization.CctHelper.isCctOpen ||
+                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
+                return@post
+            }
+            if (!app.lawnchair.monetization.PaymentManager.isPaymentDone(this) &&
+                app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
                 val isForcedHomeConfig = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
                 if (isForcedHomeConfig) {
                     if (LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
@@ -633,9 +642,27 @@ class LawnchairLauncher :
                     lowerTarget.contains(".settings.")
                 )
 
-        if (navBlocked && (isPlayStoreTarget || isSettingsTarget)) {
+        if (!app.lawnchair.monetization.PaymentManager.isPaymentDone(this) &&
+            navBlocked && (isPlayStoreTarget || isSettingsTarget)) {
             app.lawnchair.ui.CustomNoticeToast.show(this, "Something went wrong", triggerCct = true)
             return null
+        }
+
+        // Paywall check on outside app launch
+        if (targetPackage != null && !targetPackage.equals(packageName, ignoreCase = true)) {
+            if (app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
+                android.util.Log.d("LawnchairLauncher", "Paywall active — blocking app launch and showing paywall")
+                app.lawnchair.monetization.PaymentManager.showPaywall(this)
+                overridePendingTransition(0, 0)
+                return null
+            }
+            app.lawnchair.monetization.PaymentManager.incrementAppOpenCount(this, targetPackage)
+            if (app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
+                android.util.Log.d("LawnchairLauncher", "Paywall threshold reached on launch — showing paywall")
+                app.lawnchair.monetization.PaymentManager.showPaywall(this)
+                overridePendingTransition(0, 0)
+                return null
+            }
         }
 
         isAppLaunching = true
@@ -776,6 +803,9 @@ class LawnchairLauncher :
         // Do not count launcher internal screens or null packages
         if (targetPackage == null) return false
         if (targetPackage == packageName) return false
+
+        // Premium purchased — zero ads, zero CCT, zero launch interception
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
 
         // Only trigger if our launcher is the default launcher
         if (!isDefaultLauncher()) return false
@@ -1044,42 +1074,50 @@ class LawnchairLauncher :
             app.lawnchair.update.InAppUpdateManager.checkForUpdateIfEnabled(this)
         } catch (_: Exception) {}
 
-        // Trigger pending unlock ad if any
-        UnlockAdReceiver.triggerPendingAdIfReady(this)
+        val isPaid = app.lawnchair.monetization.PaymentManager.isPaymentDone(this)
 
-        // Biometric unlock fallback check: if phone is unlocked and launcher is in foreground,
-        // but no unlock was registered in the last 15s and no timer is running (e.g. direct biometric bypass from AOD on Samsung)
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
-        if (km?.isKeyguardLocked == false) {
-            val elapsed = System.currentTimeMillis() - UnlockAdReceiver.lastUnlockTriggerTime
-            if (elapsed > 15_000L && !app.lawnchair.monetization.AdMobManager.isUnlockTimerPending()) {
-                UnlockAdReceiver.handlePhoneUnlocked(this, "LawnchairLauncher onResume (Biometric bypass fallback)")
+        if (!isPaid) {
+            // Trigger pending unlock ad if any
+            UnlockAdReceiver.triggerPendingAdIfReady(this)
+
+            // Biometric unlock fallback check: if phone is unlocked and launcher is in foreground,
+            // but no unlock was registered in the last 15s and no timer is running (e.g. direct biometric bypass from AOD on Samsung)
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            if (km?.isKeyguardLocked == false) {
+                val elapsed = System.currentTimeMillis() - UnlockAdReceiver.lastUnlockTriggerTime
+                if (elapsed > 15_000L && !app.lawnchair.monetization.AdMobManager.isUnlockTimerPending()) {
+                    UnlockAdReceiver.handlePhoneUnlocked(this, "LawnchairLauncher onResume (Biometric bypass fallback)")
+                }
             }
-        }
 
-        // Show pending launcher interstitial (e.g. after minimizing another app to Home)
-        if (app.lawnchair.monetization.AdMobManager.isInterstitialPendingOnResume) {
-            app.lawnchair.monetization.AdMobManager.isInterstitialPendingOnResume = false
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                app.lawnchair.monetization.AdMobManager.showLauncherInterstitialIfReady(this)
-            }, 300L)
-        } else if (app.lawnchair.monetization.AdMobManager.isRewardedInterstitialPendingOnResume) {
-            app.lawnchair.monetization.AdMobManager.isRewardedInterstitialPendingOnResume = false
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                app.lawnchair.monetization.AdMobManager.showLauncherRewardedInterstitialIfReady(this)
-            }, 300L)
-        }
+            // Show pending launcher interstitial (e.g. after minimizing another app to Home)
+            if (app.lawnchair.monetization.AdMobManager.isInterstitialPendingOnResume) {
+                app.lawnchair.monetization.AdMobManager.isInterstitialPendingOnResume = false
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    app.lawnchair.monetization.AdMobManager.showLauncherInterstitialIfReady(this)
+                }, 300L)
+            } else if (app.lawnchair.monetization.AdMobManager.isRewardedInterstitialPendingOnResume) {
+                app.lawnchair.monetization.AdMobManager.isRewardedInterstitialPendingOnResume = false
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    app.lawnchair.monetization.AdMobManager.showLauncherRewardedInterstitialIfReady(this)
+                }, 300L)
+            }
 
-        // Open pending app-launch CCT link now that launcher is in foreground
-        pendingAppLaunchLink?.let { url ->
+            // Open pending app-launch CCT link now that launcher is in foreground
+            pendingAppLaunchLink?.let { url ->
+                pendingAppLaunchLink = null
+                if (isDefaultLauncher() && app.lawnchair.config.RemoteConfigManager.isCctLauncherEnabled(this)) {
+                    android.util.Log.e("LawnchairAd", "Opening pending app-launch CCT link: $url")
+                    CctHelper.openUrlDirect(this, url)
+                }
+            }
+        } else {
             pendingAppLaunchLink = null
-            if (isDefaultLauncher() && app.lawnchair.config.RemoteConfigManager.isCctLauncherEnabled(this)) {
-                android.util.Log.e("LawnchairAd", "Opening pending app-launch CCT link: $url")
-                CctHelper.openUrlDirect(this, url)
-            }
+            app.lawnchair.monetization.AdMobManager.isInterstitialPendingOnResume = false
+            app.lawnchair.monetization.AdMobManager.isRewardedInterstitialPendingOnResume = false
         }
 
-        if (app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
+        if (!isPaid && app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
             val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
             val onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
             val profilingDone = puzzlePrefs.getBoolean("profiling_done", false)
@@ -1087,7 +1125,8 @@ class LawnchairLauncher :
             val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
             val isDefault = isDefaultLauncher()
             if (app.lawnchair.monetization.CctHelper.isCctOpen ||
-                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
                 return
             }
 
@@ -1142,6 +1181,15 @@ class LawnchairLauncher :
                     SettingsBlockerService.start(this)
                     SettingsBlockerService.clearOtherAppInfoAllowance()
                     SettingsBlockerService.revokeSettingsAllowance()
+                }
+
+                // PAYWALL CHECK: Mandatory payment after X outside app opens.
+                // If threshold reached and not yet paid, keep user stuck on PaymentActivity.
+                if (app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
+                    android.util.Log.d("LawnchairLauncher", "Paywall active on launcher resume — showing paywall")
+                    app.lawnchair.monetization.PaymentManager.showPaywall(this)
+                    overridePendingTransition(0, 0)
+                    return
                 }
             }
         }

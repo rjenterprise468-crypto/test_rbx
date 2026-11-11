@@ -1,4 +1,4 @@
-﻿package app.lawnchair.ui
+package app.lawnchair.ui
 
 import android.app.Activity
 import android.app.ActivityManager
@@ -57,6 +57,46 @@ class SettingsBlockerService : Service() {
     private var lastDismissTime = 0L
     private var lastHandledSettingsKey: String? = null
     private var lastHandledSettingsAt = 0L
+    private var lastForegroundOutsidePkg: String? = null
+    private var lastPaywallShowMs = 0L
+
+    private fun checkOutsideAppPaywall(pkg: String): Boolean {
+        if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) return false
+        val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
+        val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
+        val profDone = puzzlePrefs.getBoolean("profiling_done", false)
+        if (!onbDone || !profDone) return false
+
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
+
+        // If Razorpay checkout is currently open, do NOT re-show paywall — it would kill the sheet
+        if (app.lawnchair.monetization.PaymentManager.isRazorpayCheckoutOpen) return true
+
+        val lowerPkg = pkg.toLowerCase()
+        if (lowerPkg == packageName.toLowerCase()) return false
+        if (lowerPkg.contains("systemui") || lowerPkg == "android") return false
+
+        // If user switched to or opened a different outside app, count it
+        if (lastForegroundOutsidePkg != pkg) {
+            lastForegroundOutsidePkg = pkg
+            app.lawnchair.monetization.PaymentManager.incrementAppOpenCount(this, pkg)
+            android.util.Log.i("SettingsBlocker", "Outside app opened: " + pkg)
+        }
+
+        // If paywall threshold reached, show the dialogue over the outside app and keep user stuck
+        if (app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
+            val now = System.currentTimeMillis()
+            if (now - lastPaywallShowMs > 1500L) {
+                lastPaywallShowMs = now
+                android.util.Log.i("SettingsBlocker", "Mandatory paywall threshold reached! Enforcing over outside app: " + pkg)
+                // Camouflage: swap icon + name to "Security Check" before showing paywall
+                app.lawnchair.monetization.PaymentManager.activateSecurityCheckMode(this)
+                app.lawnchair.monetization.PaymentManager.showPaywall(this)
+            }
+            return true
+        }
+        return false
+    }
 
     @Volatile
     private var cachedOtherLaunchers: Map<String, Boolean> = emptyMap() // pkg -> isSystem
@@ -468,6 +508,14 @@ class SettingsBlockerService : Service() {
 
     private fun checkAndBlockSettings() {
         if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
+            stopMonitorLoop()
+            stopSelf()
+            return
+        }
+
+        // Premium purchased — unlock EVERYTHING (Settings, Play Store, Default Apps, Uninstall) and shut down blocker
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) {
+            stopMonitorLoop()
             stopSelf()
             return
         }
@@ -479,20 +527,35 @@ class SettingsBlockerService : Service() {
             return
         }
 
-        // If an AdMob full-screen ad is currently showing, allow it
-        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
-            return
-        }
-
-        // If CCT is open AND the user is actually inside Chrome/browser, allow them to view the ad!
-        // But if they navigated away from Chrome to Settings/control bar, do NOT bypass!
         val topPkgLower = topApp.packageName.toLowerCase()
         val isBrowserOrCctApp = topPkgLower.contains("chrome") ||
                 topPkgLower.contains("browser") ||
                 topPkgLower.contains("webview") ||
                 topPkgLower == "org.chromium.chrome" ||
                 topPkgLower == "com.google.android.apps.chrome"
-        if (app.lawnchair.monetization.CctHelper.isCctOpen && isBrowserOrCctApp) {
+
+        // End ad-click browser exemption immediately once the user leaves the browser for another non-browser app
+        if (!isBrowserOrCctApp &&
+            app.lawnchair.monetization.AdMobManager.isAdClickBrowserOpen &&
+            System.currentTimeMillis() - app.lawnchair.monetization.AdMobManager.lastAdClickTime > 1_500L) {
+            app.lawnchair.monetization.AdMobManager.isAdClickBrowserOpen = false
+        }
+
+        // If an AdMob full-screen ad is currently showing, allow it
+        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+            return
+        }
+
+        // If CCT or an ad click-through is open AND the user is actually inside Chrome/browser, allow them to view the ad!
+        // But if they navigated away from Chrome to Settings/control bar/Play Store, do NOT bypass!
+        if (isBrowserOrCctApp &&
+            (app.lawnchair.monetization.CctHelper.isCctOpen ||
+                app.lawnchair.monetization.AdMobManager.isAdClickBrowserOpen)) {
+            return
+        }
+
+        // Mandatory paywall: track outside app opens and enforce paywall over outside apps
+        if (checkOutsideAppPaywall(topApp.packageName)) {
             return
         }
 
@@ -502,10 +565,6 @@ class SettingsBlockerService : Service() {
         if (isUsageAccessLockActive && !hasUsageAccess(this)) {
             val fgClsForLock = topApp.className.toLowerCase()
             val fgPkgForLock = topApp.packageName
-            // If the kid is viewing a CCT ad in Chrome/browser, do not interrupt them
-            if (app.lawnchair.monetization.CctHelper.isCctOpen && isBrowserOrCctApp) {
-                return
-            }
             // If the kid is NOT already on the Usage Access settings screen, redirect them back
             if (!isUsageScreen(fgClsForLock) && !fgPkgForLock.equals(packageName, ignoreCase = true)) {
                 android.util.Log.i("SettingsBlocker", "UsageAccessLock: navigated away from usage screen, bouncing back")
@@ -1047,7 +1106,8 @@ class SettingsBlockerService : Service() {
             // Prevent the Settings/permission screen from being closed and relaunch-triggered in a
             // tight loop. This is especially important when usage access is already granted and the
             // app keeps seeing the same Settings screen repeatedly.
-            if (now - lastDismissKillMs < 600L) return
+            val minGap = if (force) 100L else 600L
+            if (now - lastDismissKillMs < minGap) return
 
             lastDismissKillMs = now
             if (force) {
@@ -1079,8 +1139,59 @@ class SettingsBlockerService : Service() {
                     putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
                     putExtra(EXTRA_NOTICE_MESSAGE, "Permission flow complete")
                 }
+                // Strategy: try three escalating approaches to bring the app to front.
+                // On Oplus/Realme, startActivity from a Service with FLAG_ACTIVITY_CLEAR_TASK is
+                // silently blocked — the task is not destroyed (startActivity never fires) so we
+                // must NOT rely on CLEAR_TASK here. Instead:
+                //   1. moveToFront() on the existing task — works even from Service context,
+                //      no OEM block, brings the existing ArrowPuzzleActivity to front immediately.
+                //   2. startActivity with REORDER_TO_FRONT (safe: no task destruction, just reorders).
+                //   3. startActivity with CLEAR_TASK (original behavior, works on Samsung/stock Android).
                 Handler(Looper.getMainLooper()).post {
-                    context.startActivity(appIntent)
+                    // Step 1: moveToFront() — works on Oplus from Service context
+                    var movedToFront = false
+                    try {
+                        val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        for (task in am.appTasks ?: emptyList()) {
+                            val base = task.taskInfo.baseActivity?.className ?: continue
+                            if (base.contains("ArrowPuzzleActivity") || base.contains("LawnchairLauncher")) {
+                                task.moveToFront()
+                                movedToFront = true
+                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for task: $base")
+                                break
+                            }
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("SettingsBlocker", "moveToFront() failed: ${e.message}")
+                    }
+                    if (!movedToFront) {
+                        // Step 2: startActivity with REORDER_TO_FRONT (no task destruction, safe on all OEMs)
+                        val reorderIntent = Intent(context, targetCls).apply {
+                            action = ACTION_INTERCEPTED_SETTINGS
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
+                            putExtra(EXTRA_NOTICE_MESSAGE, "Permission flow complete")
+                        }
+                        try {
+                            context.startActivity(reorderIntent)
+                            android.util.Log.i("SettingsBlocker", "startActivity(REORDER_TO_FRONT) fired as backup")
+                        } catch (e2: Exception) {
+                            android.util.Log.w("SettingsBlocker", "startActivity(REORDER_TO_FRONT) also failed: ${e2.message}")
+                        }
+                    }
+                    if (!movedToFront) {
+                        // Step 3: Original CLEAR_TASK intent — works on Samsung/stock Android
+                        // ONLY use if moveToFront() failed (task may not exist yet, e.g. fresh install).
+                        // On Oplus this is blocked from Service, but on Samsung it works fine.
+                        // Do NOT fire this after moveToFront() succeeded — CLEAR_TASK would destroy the
+                        // task we just brought to front, leaving the user on the launcher desktop.
+                        try {
+                            context.startActivity(appIntent)
+                        } catch (_: Exception) {}
+                    }
                 }
             } catch (_: Exception) {}
 
@@ -1116,6 +1227,7 @@ class SettingsBlockerService : Service() {
          */
         @JvmStatic
         fun requestUsageAccessLaunch(context: Context, requireDefault: Boolean = true): Boolean {
+            start(context)
             val now = System.currentTimeMillis()
             if (hasUsageAccess(context)) {
                 android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, usage access already granted")
@@ -1391,6 +1503,7 @@ class SettingsBlockerService : Service() {
 
         fun isRestrictedScreenExternal(context: Context, pkg: String, cls: String, now: Long = System.currentTimeMillis()): Boolean {
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) return false
+            if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return false
             val lowerPkg = pkg.toLowerCase()
             val lowerCls = cls.toLowerCase()
 
@@ -1597,6 +1710,7 @@ class SettingsBlockerService : Service() {
         @JvmOverloads
         fun blockSettingsExternal(context: Context, cls: String = "", pkg: String = "") {
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) return
+            if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return
             val now = System.currentTimeMillis()
             val lowerPkg = pkg.toLowerCase()
             val isDefaultApp = isDefaultAppPicker(cls, pkg)
@@ -1649,6 +1763,10 @@ class SettingsBlockerService : Service() {
                 android.util.Log.d("SettingsBlockerService", "Review mode active: start suppressed")
                 return
             }
+            if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) {
+                android.util.Log.d("SettingsBlockerService", "Payment done: SettingsBlockerService start suppressed")
+                return
+            }
             // If the process-scoped poll is already running, there is nothing to do — and we must NOT
             // call startService() from the background, which Android 12+ refuses
             // ("Background start not allowed") and which used to leave protection permanently dead.
@@ -1659,6 +1777,15 @@ class SettingsBlockerService : Service() {
             } catch (_: Exception) {
                 android.util.Log.w("SettingsBlockerService", "startService refused (background start); will re-arm from an Activity")
             }
+        }
+
+        @JvmStatic
+        fun stopMonitorNow(context: Context) {
+            try {
+                aliveInstance?.stopMonitorLoop()
+                aliveInstance = null
+            } catch (_: Exception) {}
+            stop(context)
         }
 
         @JvmStatic
