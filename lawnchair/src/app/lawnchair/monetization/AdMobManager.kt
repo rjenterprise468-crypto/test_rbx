@@ -58,6 +58,9 @@ import java.lang.ref.WeakReference
 
 object AdMobManager {
     private const val TAG = "AdMobManager"
+    // Fixed height (dp) of the inline native-ad media box. Both horizontal and vertical creatives are
+    // CENTER_CROP-filled into this one height so the card stays a consistent size. Tune here.
+    private const val NATIVE_MEDIA_HEIGHT_DP = 175f
     private const val PREFS_NAME = "admob_manager_prefs"
     private const val KEY_CACHED_AD_CONFIG = "cached_ad_config"
 
@@ -4305,15 +4308,18 @@ object AdMobManager {
     }
 
     private fun createHighContrastAdBadge(activity: Activity, density: Float, textSizeSp: Float = 9.5f): TextView {
+        // "AD" badge in the app's brand crimson so the ad blends with the UI. Solid fill + white
+        // uppercase text. This IS a valid AdMob ad-attribution label on its own (shown together with
+        // the AdChoices icon) — AdMob requires a clear "Ad" label, not a specific color.
         return TextView(activity).apply {
-            text = "Ad"
+            text = "AD"
             textSize = textSizeSp
             setTextColor(Color.WHITE)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setPadding((5 * density).toInt(), (1.5f * density).toInt(), (5 * density).toInt(), (1.5f * density).toInt())
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0F172A"))
-                cornerRadius = 4 * density
+                setColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
+                cornerRadius = 3 * density
             }
         }
     }
@@ -4398,8 +4404,10 @@ object AdMobManager {
             nativeAdView.headlineView = headlineView
 
             val realAdvertiser = nativeAd.advertiser?.takeIf { it.isNotBlank() }
+            // Advertiser/store line (no "Sponsored" text — the blue "AD" badge + AdChoices icon are
+            // the ad attribution, matching the Google native-template reference).
             val advertiserView = TextView(activity).apply {
-                text = realAdvertiser ?: nativeAd.store ?: "Sponsored"
+                text = realAdvertiser ?: nativeAd.store?.takeIf { it.isNotBlank() } ?: ""
                 textSize = 10f
                 setTextColor(Color.parseColor("#64748B"))
                 maxLines = 1
@@ -4446,7 +4454,10 @@ object AdMobManager {
             return nativeAdView
         }
 
-        // Standard AdMob-Policy-Compliant Media-First High-CTR Showcase Card
+        // Standard card — Google native-template style (matches the reference):
+        // header [ icon | (AD badge + headline) / body / star rating | AdChoices ], then big media,
+        // then a full-width blue INSTALL button. No "Sponsored" text: the blue "AD" badge + the
+        // AdChoices icon are the ad attribution, which is AdMob-policy compliant on their own.
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -4462,81 +4473,15 @@ object AdMobManager {
             elevation = 3 * density
         }
 
-        // 1. Top Attribution Bar ("Ad" pill left + Advertiser/Sponsored + AdChoices top-right)
-        val attrRow = LinearLayout(activity).apply {
+        // 1. Header row: icon + title column + AdChoices (top-right)
+        val headerRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.TOP
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (8 * density).toInt()
-            }
-        }
-
-        val adBadge = createHighContrastAdBadge(activity, density, 9.5f).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = (8 * density).toInt()
-            }
-        }
-        attrRow.addView(adBadge)
-
-        val realAdvertiser = nativeAd.advertiser?.takeIf { it.isNotBlank() }
-        val advertiserLabel = TextView(activity).apply {
-            text = realAdvertiser ?: "Sponsored"
-            textSize = 11f
-            setTextColor(Color.parseColor("#64748B"))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        attrRow.addView(advertiserLabel)
-        if (realAdvertiser != null) {
-            nativeAdView.advertiserView = advertiserLabel
-        }
-
-        val adChoicesView = com.google.android.libraries.ads.mobile.sdk.common.AdChoicesView(activity)
-        attrRow.addView(adChoicesView)
-        nativeAdView.adChoicesView = adChoicesView
-        card.addView(attrRow)
-
-        // 2. Media-First Showcase (>= 120dp policy height, non-cropped FIT_CENTER)
-        val mediaFrame = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (185 * density).toInt()
             ).apply {
                 bottomMargin = (10 * density).toInt()
-            }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F5F9"))
-                cornerRadius = 10 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            clipToOutline = true
-        }
-        val mediaView = MediaView(activity).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-            imageScaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        mediaFrame.addView(mediaView)
-        card.addView(mediaFrame)
-
-        // 3. App Identity + Headline + Star Rating / Store / Price Row
-        val infoRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (6 * density).toInt()
             }
         }
 
@@ -4554,7 +4499,7 @@ object AdMobManager {
                 }
                 clipToOutline = true
             }
-            infoRow.addView(iconView)
+            headerRow.addView(iconView)
             nativeAdView.iconView = iconView
         }
 
@@ -4563,17 +4508,59 @@ object AdMobManager {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
+        // Line 1: [AD] badge + headline on one line
+        val headlineRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val adBadge = createHighContrastAdBadge(activity, density, 9f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = (6 * density).toInt()
+            }
+        }
+        headlineRow.addView(adBadge)
         val headlineView = TextView(activity).apply {
             text = nativeAd.headline
             textSize = 14.5f
-            setTextColor(Color.parseColor("#0F172A"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            maxLines = 2
+            setTextColor(Color.parseColor("#202124"))
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titleCol.addView(headlineView)
+        headlineRow.addView(headlineView)
         nativeAdView.headlineView = headlineView
+        titleCol.addView(headlineRow)
 
+        // Line 2: body
+        val bodyText = nativeAd.body?.takeIf { it.isNotBlank() }
+        if (bodyText != null) {
+            val bodyView = TextView(activity).apply {
+                text = bodyText
+                textSize = 12f
+                setTextColor(Color.parseColor("#5F6368"))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setLineSpacing(2 * density, 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (2 * density).toInt()
+                }
+            }
+            titleCol.addView(bodyView)
+            nativeAdView.bodyView = bodyView
+        }
+
+        // Line 3: star rating (+ store / price when the ad provides them)
         val starRating = nativeAd.starRating?.takeIf { it > 0.0 }
         val storeName = nativeAd.store?.takeIf { it.isNotBlank() }
         val priceText = nativeAd.price?.takeIf { it.isNotBlank() }
@@ -4589,11 +4576,11 @@ object AdMobManager {
                 }
             }
             if (starRating != null) {
+                val filled = Math.round(starRating).toInt().coerceIn(0, 5)
                 val starView = TextView(activity).apply {
-                    text = "★ ${String.format(java.util.Locale.US, "%.1f", starRating)}"
-                    textSize = 11.5f
-                    setTextColor(Color.parseColor("#D97706"))
-                    setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+                    text = "★".repeat(filled) + "☆".repeat(5 - filled)
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#FBBC04"))
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
@@ -4608,7 +4595,7 @@ object AdMobManager {
                 val storeView = TextView(activity).apply {
                     text = storeName
                     textSize = 11f
-                    setTextColor(Color.parseColor("#64748B"))
+                    setTextColor(Color.parseColor("#5F6368"))
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     layoutParams = LinearLayout.LayoutParams(
@@ -4639,37 +4626,65 @@ object AdMobManager {
             titleCol.addView(metaRow)
         }
 
-        infoRow.addView(titleCol)
-        card.addView(infoRow)
+        headerRow.addView(titleCol)
 
-        // 4. Optional Body Copy
-        val bodyText = nativeAd.body?.takeIf { it.isNotBlank() }
-        if (bodyText != null) {
-            val bodyView = TextView(activity).apply {
-                text = bodyText
-                textSize = 12f
-                setTextColor(Color.parseColor("#475569"))
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                setLineSpacing(2 * density, 1f)
+        // AdChoices pinned to the top-right of the header
+        val adChoicesView = com.google.android.libraries.ads.mobile.sdk.common.AdChoicesView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = (6 * density).toInt()
+            }
+        }
+        headerRow.addView(adChoicesView)
+        nativeAdView.adChoicesView = adChoicesView
+        card.addView(headerRow)
+
+        // 2. Media showcase with a FIXED height box. BOTH horizontal and vertical creatives/videos
+        // load into the SAME fixed space and fill it via CENTER_CROP, so the card height is always
+        // consistent and there is never any blank/letterbox space. If the ad has no media we skip the
+        // frame entirely rather than show an empty box.
+        var mediaView: MediaView? = null
+        val mediaContent = nativeAd.mediaContent
+        if (mediaContent != null) {
+            val mediaHpx = (NATIVE_MEDIA_HEIGHT_DP * density).toInt()
+            val mediaFrame = FrameLayout(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    mediaHpx
                 ).apply {
-                    bottomMargin = (10 * density).toInt()
+                    bottomMargin = (12 * density).toInt()
                 }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F1F5F9"))
+                    cornerRadius = 10 * density
+                    setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
+                }
+                clipToOutline = true
             }
-            card.addView(bodyView)
-            nativeAdView.bodyView = bodyView
+            mediaView = MediaView(activity).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                // Fill the fixed box for every orientation (no blank bars); slight crop on extreme
+                // vertical/ultra-wide creatives is intentional to keep the height constant.
+                imageScaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            mediaFrame.addView(mediaView)
+            card.addView(mediaFrame)
         }
 
-        // 5. Prominent Full-Width Crimson CTA Button (46dp)
+        // 3. Full-width CTA button in the app's brand crimson gradient (keeps the ad-provided
+        // call-to-action text; never fabricated).
         val ctaView = TextView(activity).apply {
             text = nativeAd.callToAction ?: "Install"
             textSize = 14.5f
             setTextColor(Color.WHITE)
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
             gravity = Gravity.CENTER
+            isAllCaps = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 (46 * density).toInt()
@@ -4678,7 +4693,7 @@ object AdMobManager {
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(app.lawnchair.theme.AppThemeColors.PRIMARY, app.lawnchair.theme.AppThemeColors.PRIMARY_GRADIENT_END)
             ).apply {
-                cornerRadius = 11 * density
+                cornerRadius = 10 * density
             }
             elevation = 2 * density
         }
