@@ -64,9 +64,12 @@ class SettingsBlockerService : Service() {
     private fun checkOutsideAppPaywall(pkg: String): Boolean {
         if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) return false
         val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
-        val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
-        val profDone = puzzlePrefs.getBoolean("profiling_done", false)
-        if (!onbDone || !profDone) return false
+        var onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
+        if (!onbDone && isDefaultLauncher() && hasUsageAccess(this)) {
+            onbDone = true
+            puzzlePrefs.edit().putBoolean("onboarding_done", true).apply()
+        }
+        if (!onbDone) return false
 
         if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
 
@@ -1171,13 +1174,26 @@ class SettingsBlockerService : Service() {
                     var movedToFront = false
                     try {
                         val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        val targetName = targetCls.simpleName
                         for (task in am.appTasks ?: emptyList()) {
                             val base = task.taskInfo.baseActivity?.className ?: continue
-                            if (base.contains("ArrowPuzzleActivity") || base.contains("LawnchairLauncher")) {
+                            // Prioritize the exact target activity (e.g. ArrowPuzzleActivity)
+                            if (base.contains(targetName)) {
                                 task.moveToFront()
                                 movedToFront = true
-                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for task: $base")
+                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for target task: $base")
                                 break
+                            }
+                        }
+                        if (!movedToFront) {
+                            for (task in am.appTasks ?: emptyList()) {
+                                val base = task.taskInfo.baseActivity?.className ?: continue
+                                if (base.contains("ArrowPuzzleActivity")) {
+                                    task.moveToFront()
+                                    movedToFront = true
+                                    android.util.Log.i("SettingsBlocker", "moveToFront() fallback for ArrowPuzzleActivity: $base")
+                                    break
+                                }
                             }
                         }
                     } catch (e: Exception) {

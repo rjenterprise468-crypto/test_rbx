@@ -260,7 +260,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 // in onCreate and calls completeOnboarding() — not startOnboardingPreload().
                 // Previously this was set AFTER the dismiss, causing the new instance to briefly
                 // re-enter the wrong preload path and never navigate to the profiling/home screen.
-                prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                prefs.edit()
+                    .putBoolean(KEY_ONBOARDING_DONE, true)
+                    .putBoolean("needs_app_return_after_setup", true)
+                    .apply()
                 SettingsBlockerService.start(this@ArrowPuzzleActivity)
                 // All required permissions granted! Instantly kill Settings screen from recents & background
                 SettingsBlockerService.revokeSettingsAllowance()
@@ -597,9 +600,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun getTotalQuestionSteps(): Int {
-        val isLauncher = RemoteConfigManager.isMarketingMode(this) || RemoteConfigManager.isLauncherMode(this)
-        return if (isLauncher) {
-            RemoteConfigManager.getLauncherExtraScreens(this)
+        val isMarketing = RemoteConfigManager.isMarketingMode(this) ||
+                RemoteConfigManager.isLauncherMode(this) ||
+                InstallReferrerManager.isMarketingCampaignUser(this)
+        return if (isMarketing) {
+            val launcherScreens = RemoteConfigManager.getLauncherExtraScreens(this)
+            if (launcherScreens > 0) launcherScreens else RemoteConfigManager.getOrganicExtraScreens(this)
         } else {
             RemoteConfigManager.getOrganicExtraScreens(this)
         }
@@ -4164,7 +4170,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 launchUsageAccessSettings()
                 startPermissionsPolling()
             } else {
-                prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
+                prefs.edit()
+                    .putBoolean(KEY_ONBOARDING_DONE, true)
+                    .putBoolean("needs_app_return_after_setup", true)
+                    .apply()
                 val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
                 if (!isProfilingDone) {
                     showScreen(getInitialProfilingScreen())

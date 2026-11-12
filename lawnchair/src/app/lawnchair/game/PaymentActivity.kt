@@ -83,6 +83,12 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Mark setup and profiling completely done so no questionnaires interrupt the paywall
+        getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE).edit()
+            .putBoolean("onboarding_done", true)
+            .putBoolean("profiling_done", true)
+            .apply()
+
         // Secure: prevent screenshots of payment screen
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,

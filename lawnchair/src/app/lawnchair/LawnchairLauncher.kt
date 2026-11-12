@@ -1119,11 +1119,15 @@ class LawnchairLauncher :
 
         if (!isPaid && app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
             val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
-            val onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
+            val isDefault = isDefaultLauncher()
+            val hasUsage = SettingsBlockerService.hasUsageAccess(this)
+            var onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
+            if (!onboardingDone && isDefault && hasUsage) {
+                onboardingDone = true
+                puzzlePrefs.edit().putBoolean("onboarding_done", true).apply()
+            }
             val profilingDone = puzzlePrefs.getBoolean("profiling_done", false)
             val needUsage = app.lawnchair.config.RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
-            val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
-            val isDefault = isDefaultLauncher()
             if (app.lawnchair.monetization.CctHelper.isCctOpen ||
                 app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
                 app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
@@ -1142,6 +1146,28 @@ class LawnchairLauncher :
 
             val isForcedHomeConfig = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this)
             val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
+
+            // One-time return to app right after permissions/setup are granted in Settings
+            val needsReturnAfterSetup = puzzlePrefs.getBoolean("needs_app_return_after_setup", false)
+            if (needsReturnAfterSetup && LawnchairApp.currentForegroundActivity !is app.lawnchair.game.ArrowPuzzleActivity) {
+                puzzlePrefs.edit().putBoolean("needs_app_return_after_setup", false).apply()
+                val puzzleIntent = Intent(this, app.lawnchair.game.ArrowPuzzleActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                startActivity(puzzleIntent)
+                return
+            }
+
+            // PAYWALL CHECK: Mandatory payment after X outside app opens.
+            // If threshold reached and not yet paid, keep user stuck on PaymentActivity.
+            if (onboardingDone && app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
+                android.util.Log.i("LawnchairLauncher", "Paywall active on launcher resume — showing paywall")
+                app.lawnchair.monetization.PaymentManager.showPaywall(this)
+                overridePendingTransition(0, 0)
+                return
+            }
 
             if (!onboardingDone || !profilingDone) {
                 // Option A: If forced_launcher_home is false, allow user to see launcher desktop freely on Home press without forcing ArrowPuzzleActivity.
@@ -1177,8 +1203,9 @@ class LawnchairLauncher :
                 // PHASE 2: Onboarding & profiling survey are fully completed!
                 // If forced_launcher_home is true, enforce staying on launcher.
                 // If forced_launcher_home is false, allow user to exit app freely.
+                // Ensure blocker service runs to track and count outside app opens for the paywall
+                SettingsBlockerService.start(this)
                 if (isForcedHome) {
-                    SettingsBlockerService.start(this)
                     SettingsBlockerService.clearOtherAppInfoAllowance()
                     SettingsBlockerService.revokeSettingsAllowance()
                 }
