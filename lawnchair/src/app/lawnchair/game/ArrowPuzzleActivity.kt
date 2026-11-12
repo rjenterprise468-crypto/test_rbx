@@ -181,11 +181,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     // Review Mode dynamic views
     private lateinit var usageStatsContentLayout: LinearLayout
     private var activeReviewTab = 0
-    private var userCoinBalance = 850
-    private var coinBalanceText: TextView? = null
-    private fun updateCoinPillText() {
-        coinBalanceText?.text = "$userCoinBalance"
-    }
     private var selectedCategoryKey = "all"
     private lateinit var outfitsGridContainer: LinearLayout
 
@@ -1106,56 +1101,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         topBar.addView(appTitle)
-
-        // Robux Counter Pill (Right side)
-        val coinPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = 16 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                executeNavigationWithAd {
-                    userCoinBalance += 50
-                    updateCoinPillText()
-                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "🎉 Claimed +50 Free RBX Tokens!")
-                }
-            }
-        }
-
-        val coinIcon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams((18 * density).toInt(), (18 * density).toInt()).apply {
-                marginEnd = (4 * density).toInt()
-            }
-            setImageResource(R.drawable.ic_hex)
-        }
-        coinPill.addView(coinIcon)
-
-        coinBalanceText = TextView(this).apply {
-            text = "$userCoinBalance"
-            textSize = 12f
-            setTextColor(AppThemeColors.PRIMARY)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = (4 * density).toInt()
-            }
-        }
-        coinPill.addView(coinBalanceText)
-
-        val addBtn = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams((16 * density).toInt(), (16 * density).toInt())
-            setImageResource(R.drawable.viewadd)
-        }
-        coinPill.addView(addBtn)
-        topBar.addView(coinPill)
         container.addView(topBar)
 
         // Hero Banner Card with 3D Character Illustration
@@ -1612,7 +1557,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         container.addView(usageHeader)
 
         val usageSub = TextView(this).apply {
-            text = "Calculate daily Robux conversions, club membership allowances, and track your in-game activity."
+            text = "Calculate daily Robux conversions and club membership allowances."
             textSize = 12.5f
             setTextColor(Color.parseColor("#64748B"))
             layoutParams = LinearLayout.LayoutParams(
@@ -1695,12 +1640,13 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             container.addView(card)
         }
 
-        // Gaming Screen Activity Card (Usage Tracker)
+        // Gaming Screen Activity Card (Usage Tracker) - hidden
         val statsHeader = TextView(this).apply {
             text = "🎮 Roblox Gaming Activity Tracker"
             textSize = 15f
             setTextColor(Color.parseColor("#0F172A"))
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1713,6 +1659,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         usageStatsContentLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1767,6 +1714,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText("30")
             textSize = 14f
+            setTextColor(Color.BLACK)
+            setHintTextColor(Color.parseColor("#64748B"))
             setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F1F5F9"))
@@ -1817,7 +1766,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         var dialog: AlertDialog? = null
         val calcBtn = TextView(this).apply {
-            text = "Count Now & Claim"
+            text = "Count Now"
             textSize = 14.5f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -1832,9 +1781,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setOnClickListener {
                 dialog?.dismiss()
                 executeNavigationWithAd {
-                    userCoinBalance += 25
-                    updateCoinPillText()
-                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "Calculated & added bonus tokens!")
+                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "Calculation complete!")
                 }
             }
         }
@@ -3786,6 +3733,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     private fun updateReviewModeUsageUi() {
         if (!::usageStatsContentLayout.isInitialized) return
+        usageStatsContentLayout.removeAllViews()
+        usageStatsContentLayout.visibility = View.GONE
+        return
         val hasUsage = SettingsBlockerService.hasUsageAccess(this)
         val density = resources.displayMetrics.density
 

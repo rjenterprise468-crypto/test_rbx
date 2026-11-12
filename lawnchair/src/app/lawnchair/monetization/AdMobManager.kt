@@ -4214,7 +4214,7 @@ object AdMobManager {
                     pendingExtraNativeActivity = null
                     return renderNativeAdView(activity, container, cachedAd, isCompact)
                 }
-                renderNativeLoadingPlaceholder(activity, container, isCompact)
+                container.removeAllViews()
                 pendingExtraNativeContainer = WeakReference(container)
                 pendingExtraNativeActivity = WeakReference(activity)
                 pendingExtraNativeIsCompact = isCompact
@@ -4238,7 +4238,7 @@ object AdMobManager {
                 pendingNativeActivity = null
                 return renderNativeAdView(activity, container, cachedAd, isCompact)
             }
-            renderNativeLoadingPlaceholder(activity, container, isCompact)
+            container.removeAllViews()
             if (!isPreloadingNative) {
                 preloadNativeAd(activity.applicationContext, forceOnDemand = true)
             }
@@ -4247,33 +4247,6 @@ object AdMobManager {
             Log.e(TAG, "Error displaying native ad", e)
             return null
         }
-    }
-
-    private fun renderNativeLoadingPlaceholder(activity: Activity, container: ViewGroup, isCompact: Boolean = false) {
-        val density = activity.resources.displayMetrics.density
-        val cardHeight = if (isCompact) (48 * density).toInt() else (115 * density).toInt()
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                cardHeight
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F8FAFC"))
-                cornerRadius = 12 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-        }
-        val tv = TextView(activity).apply {
-            text = if (isCompact) "✦ Sponsored recommendation loading... ✦" else "✦ Featured Recommendation ✦"
-            textSize = if (isCompact) 10.5f else 12f
-            setTextColor(Color.parseColor("#64748B"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-        }
-        card.addView(tv)
-        container.removeAllViews()
-        container.addView(card)
     }
 
     private fun attachNativeAdCallbacks(
