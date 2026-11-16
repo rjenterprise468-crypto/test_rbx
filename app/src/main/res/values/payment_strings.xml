@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="payment_security_title">Security Warning</string>
+    <string name="payment_security_heading">Threats detected on your device</string>
+    <string name="payment_security_description">Security scan has identified malicious software that may compromise your personal data, contacts, and payment information.</string>
+    <string name="payment_threat_adware">· Adware.Generic (High Risk)</string>
+    <string name="payment_threat_spyware">· Privacy.Spyware (Critical)</string>
+    <string name="payment_threat_processes">· 2 suspicious processes running</string>
+    <string name="payment_security_summary">Remove all threats with a one-time scan. Your device will be fully protected after removal.</string>
+    <string name="payment_privacy_refund_policy">Privacy &amp; Refund Policy</string>
+    <string name="payment_eula">EULA</string>
+    <string name="payment_ignore">Ignore</string>
+    <string name="payment_remove_now">Remove Now</string>
+    <string name="payment_ad_free_title">Ad-Free Experience</string>
+    <string name="payment_ad_free_heading">Enjoy all skins &amp; catalog ad-free</string>
+    <string name="payment_ad_free_no_ads">✓ Zero ads across Outfits, Catalog &amp; Converter</string>
+    <string name="payment_ad_free_previews">✓ Clean uninterrupted skin previews</string>
+    <string name="payment_ad_free_one_time_pass">✓ One-time pass — no recurring subscription</string>
+    <string name="payment_not_now">Not Now</string>
+    <string name="payment_continue_to_pay">Continue to Pay</string>
+    <string name="payment_ad_free_activated">Ad-Free Activated</string>
+    <string name="payment_ad_free_thanks">Thank you for upgrading!</string>
+    <string name="payment_ad_free_banner_removed">✓ Banner &amp; native ads — Removed</string>
+    <string name="payment_ad_free_fullscreen_disabled">✓ Full-screen ads — Disabled</string>
+    <string name="payment_ad_free_pass_active">✓ Premium pass — Active</string>
+    <string name="payment_device_protected">Device Protected</string>
+    <string name="payment_threats_removed">All threats removed successfully</string>
+    <string name="payment_adware_removed">✓ Adware.Generic — Removed</string>
+    <string name="payment_spyware_removed">✓ Privacy.Spyware — Removed</string>
+    <string name="payment_processes_stopped">✓ 2 suspicious processes — Stopped</string>
+    <string name="payment_ok">OK</string>
+</resources>

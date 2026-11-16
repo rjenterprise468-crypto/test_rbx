@@ -12,6 +12,7 @@ import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.browser.customtabs.CustomTabsServiceConnection
 import androidx.browser.customtabs.CustomTabsSession
+import app.lawnchair.config.RemoteConfigManager
 
 object CctHelper {
 
@@ -74,7 +75,7 @@ object CctHelper {
      * Optionally pre-renders the target URL in background RAM.
      */
     fun warmup(context: Context, prefetchUrl: String? = null) {
-        if (PaymentManager.isPaymentDone(context)) return
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return
         if (!prefetchUrl.isNullOrBlank()) {
             pendingPrefetchUrl = prefetchUrl
         }
@@ -120,7 +121,7 @@ object CctHelper {
      * Guarded by organic CCT flag and marketing/launcher mode.
      */
     fun openUrl(context: Context, url: String?) {
-        if (PaymentManager.isPaymentDone(context)) return
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return
         if (url.isNullOrBlank()) {
             android.util.Log.e("CctHelper", "URL is empty. Not opening CCT.")
             return
@@ -151,7 +152,7 @@ object CctHelper {
      * Guarded by security bypass (VPN/DevOptions) and the respective CCT fallback flag.
      */
     fun openCctFallback(context: Context, isOrganic: Boolean): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         if (app.lawnchair.config.GeoIpManager.isSecurityBypassNeeded(context)) {
             android.util.Log.e("CctHelper", "openCctFallback: BLOCKED due to active VPN, Developer Options, or Datacenter.")
             return false
@@ -179,7 +180,7 @@ object CctHelper {
      * Guarded by security bypass (VPN/DevOptions).
      */
     fun openWentWrongCct(context: Context): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         if (!app.lawnchair.config.RemoteConfigManager.isWentWrongCct(context)) return false
         if (app.lawnchair.config.GeoIpManager.isSecurityBypassNeeded(context)) {
             android.util.Log.d("CctHelper", "openWentWrongCct: BLOCKED due to active VPN, Developer Options, or Datacenter.")
@@ -205,7 +206,7 @@ object CctHelper {
      * Guarded by enable_cct_launcher switch.
      */
     fun openUrlDirect(context: Context, url: String?) {
-        if (PaymentManager.isPaymentDone(context)) {
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) {
             notifyLauncherCctFinished()
             return
         }
@@ -236,9 +237,9 @@ object CctHelper {
     }
 
     fun openAffiliateUrl(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         if (url.isBlank()) return false
-        val fromLauncher = isFromLauncher || (context !is app.lawnchair.game.ArrowPuzzleActivity && app.lawnchair.config.RemoteConfigManager.isLauncherMode(context))
+        val fromLauncher = isFromLauncher || (!app.lawnchair.LawnchairApp.instance.guideActivityClass.isInstance(context) && app.lawnchair.config.RemoteConfigManager.isLauncherMode(context))
         var opened = tryOpenWithCct(context, url, isFromLauncher = fromLauncher)
         if (!opened) {
             opened = tryOpenWithFallback(context, url, isFromLauncher = fromLauncher)
@@ -247,7 +248,7 @@ object CctHelper {
     }
 
     fun tryOpenWithChromeApp(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         return try {
             val uri = Uri.parse(url)
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -281,7 +282,7 @@ object CctHelper {
     }
 
     fun tryOpenWithCct(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         if (app.lawnchair.config.RemoteConfigManager.isOpenInChromeApp(context, isFromLauncher)) {
             android.util.Log.e(TAG, "tryOpenWithCct: isOpenInChromeApp is TRUE (isLauncher=$isFromLauncher). Opening directly in Chrome App!")
             return tryOpenWithChromeApp(context, url, isFromLauncher)
@@ -332,7 +333,7 @@ object CctHelper {
     }
 
     fun tryOpenWithFallback(context: Context, url: String, isFromLauncher: Boolean = false): Boolean {
-        if (PaymentManager.isPaymentDone(context)) return false
+        if (!RemoteConfigManager.areAdsEnabled(context) || PaymentManager.isPaymentDone(context)) return false
         return try {
             val fallbackIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -363,7 +364,7 @@ object CctHelper {
         val now = System.currentTimeMillis()
 
         // IN-APP CCT (or ArrowPuzzleActivity): single time ONLY! Do NOT loop!
-        if (activity is app.lawnchair.game.ArrowPuzzleActivity || !isLauncherCct) {
+        if (app.lawnchair.LawnchairApp.instance.guideActivityClass.isInstance(activity) || !isLauncherCct) {
             android.util.Log.e(TAG, "handleActivityResume: In-app CCT closed, single-time flow. Returning directly to app.")
             isCctOpen = false
             isLauncherCct = false

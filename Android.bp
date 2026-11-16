@@ -202,7 +202,7 @@ android_app {
         "ext_tests/res",
     ],
     optimize: {
-        proguard_flags_files: ["proguard.pro"],
+        proguard_flags_files: ["app/proguard-rules.pro"],
         // Proguard is disable for testing. Derivarive prjects to keep proguard enabled
         enabled: false,
     },
@@ -385,7 +385,7 @@ android_app {
     resource_dirs: ["quickstep/res"],
 
     additional_manifests: [
-        "quickstep/AndroidManifest-launcher.xml",
+        "app/src/withQuickstep/AndroidManifest-launcher.xml",
         "AndroidManifest-common.xml",
     ],
 

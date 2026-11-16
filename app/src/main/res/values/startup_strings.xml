@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="startup_loading">Getting the app ready</string>
+    <string name="startup_config">Loading app configuration…</string>
+    <string name="startup_setup">Finishing setup…</string>
+    <string name="startup_slow">Still connecting. This may take a moment.</string>
+    <string name="startup_offline">You’re offline</string>
+    <string name="startup_offline_help">Check your connection and try again.</string>
+    <string name="startup_connection_error">Couldn’t load app configuration</string>
+    <string name="startup_retry">Retry</string>
+</resources>

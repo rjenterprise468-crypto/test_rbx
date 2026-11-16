@@ -1,6 +1,7 @@
 package app.lawnchair.config
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -20,9 +21,11 @@ object InstallReferrerManager {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         // Zero Delay: If already checked and saved, re-evaluate instantly from cache
-        if (prefs.getBoolean(KEY_REFERRER_CHECKED, false) || prefs.contains(KEY_REFERRER_URL)) {
+        if (prefs.contains(KEY_REFERRER_URL)) {
             val savedReferrer = prefs.getString(KEY_REFERRER_URL, "")
-            val isCampaign = isCampaignReferrer(savedReferrer)
+            val isCampaign = matchesMarketingSignals(
+                savedReferrer, RemoteConfigManager.getMarketingReferrerSignals(appContext)
+            )
             prefs.edit().putBoolean(KEY_IS_MARKETING_CAMPAIGN, isCampaign).apply()
             Log.d(TAG, "Cached referrer evaluated in 0ms: isCampaign=$isCampaign (url=$savedReferrer)")
             onComplete?.invoke(isCampaign)
@@ -43,10 +46,6 @@ object InstallReferrerManager {
                         try {
                             referrerClient.endConnection()
                         } catch (_: Exception) {}
-                        prefs.edit()
-                            .putBoolean(KEY_REFERRER_CHECKED, true)
-                            .putBoolean(KEY_IS_MARKETING_CAMPAIGN, false)
-                            .apply()
                         onComplete?.invoke(false)
                     }
                 }
@@ -68,7 +67,9 @@ object InstallReferrerManager {
                                 val referrerUrl = response.installReferrer ?: ""
                                 Log.e(TAG, "Install referrer received: $referrerUrl")
 
-                                val isCampaign = isCampaignReferrer(referrerUrl)
+                                val isCampaign = matchesMarketingSignals(
+                                    referrerUrl, RemoteConfigManager.getMarketingReferrerSignals(appContext)
+                                )
                                 prefs.edit()
                                     .putString(KEY_REFERRER_URL, referrerUrl)
                                     .putBoolean(KEY_IS_MARKETING_CAMPAIGN, isCampaign)
@@ -83,7 +84,6 @@ object InstallReferrerManager {
                                 onComplete?.invoke(isCampaign)
                             } catch (e: Exception) {
                                 Log.e(TAG, "Error reading referrer details", e)
-                                prefs.edit().putBoolean(KEY_REFERRER_CHECKED, true).apply()
                                 onComplete?.invoke(false)
                             } finally {
                                 try {
@@ -93,17 +93,15 @@ object InstallReferrerManager {
                         }
                         InstallReferrerClient.InstallReferrerResponse.FEATURE_NOT_SUPPORTED -> {
                             Log.w(TAG, "Install referrer not supported on this device")
-                            prefs.edit().putBoolean(KEY_REFERRER_CHECKED, true).apply()
+                            prefs.edit().putString(KEY_REFERRER_URL, "").apply()
                             onComplete?.invoke(false)
                         }
                         InstallReferrerClient.InstallReferrerResponse.SERVICE_UNAVAILABLE -> {
                             Log.w(TAG, "Install referrer service unavailable")
-                            prefs.edit().putBoolean(KEY_REFERRER_CHECKED, true).apply()
                             onComplete?.invoke(false)
                         }
                         else -> {
                             Log.w(TAG, "Install referrer setup response: $responseCode")
-                            prefs.edit().putBoolean(KEY_REFERRER_CHECKED, true).apply()
                             onComplete?.invoke(false)
                         }
                     }
@@ -119,62 +117,44 @@ object InstallReferrerManager {
         }
     }
 
-    /**
-     * Strict Google Ads Referrer Parser:
-     * - Organic Filter (CRITICAL): utm_medium=organic or (not set) returns false.
-     * - Paid Google Ads Signals: gclid, gbraid, wbraid, or utm_medium=cpi/cpc/ppc/paid returns true.
-     * - Safety Fallback: empty/null returns false.
-     */
-    fun isCampaignReferrer(referrer: String?): Boolean {
-        if (referrer.isNullOrBlank()) return false
-        val lower = referrer.lowercase()
+    private fun parseReferrer(referrer: String?): Map<String, List<String>> {
+        val query = referrer.orEmpty().substringAfter('?').substringBefore('#')
+        return query.split('&').mapNotNull { field ->
+            val separator = field.indexOf('=')
+            if (separator <= 0) return@mapNotNull null
+            val key = Uri.decode(field.substring(0, separator)).trim().lowercase()
+            val value = Uri.decode(field.substring(separator + 1).replace('+', ' ')).trim()
+            if (value.isEmpty()) null else key to value
+        }.groupBy({ it.first }, { it.second })
+    }
 
-        // 1. ORGANIC FILTER (CRITICAL - Never treat organic or unset users as Google Ads!)
-        if (lower.contains("utm_medium=organic") ||
-            lower.contains("utm_source=(not set)") ||
-            lower.contains("utm_source=(not%20set)") ||
-            lower.contains("utm_medium=(not set)") ||
-            lower.contains("utm_medium=(not%20set)")
-        ) {
-            return false
-        }
+    fun isCampaignReferrer(referrer: String?): Boolean = hasPaidAttribution(parseReferrer(referrer))
 
-        // 2. PAID GOOGLE ADS CLICK IDS (Google Ads CPI, Search, Display, YouTube, App Campaigns)
-        if (lower.contains("gclid=") || lower.contains("gclid") ||
-            lower.contains("gbraid=") || lower.contains("wbraid=")
-        ) {
+    private fun matchesMarketingSignals(referrer: String?, signals: Set<String>?): Boolean {
+        if (signals?.contains("google") == true && Uri.decode(referrer.orEmpty()).contains("google", ignoreCase = true)) {
             return true
         }
+        return hasPaidAttribution(parseReferrer(referrer), signals)
+    }
 
-        // 3. PAID META / FACEBOOK CLICK ID
-        if (lower.contains("fbclid=") || lower.contains("fbclid")) {
-            return true
+    private fun hasPaidAttribution(
+        parameters: Map<String, List<String>>,
+        signals: Set<String>? = null,
+    ): Boolean {
+        val sources = parameters["utm_source"].orEmpty()
+        val mediums = parameters["utm_medium"].orEmpty()
+        if (sources.any { it.equals("(not set)", ignoreCase = true) } ||
+            mediums.any { it.equals("organic", ignoreCase = true) || it.equals("(not set)", ignoreCase = true) }
+        ) return false
+
+        val hasPaidMedium = mediums.any {
+            it.lowercase() in setOf("cpi", "cpc", "ppc", "paid", "paid_social", "cpm")
         }
-
-        // 4. PAID MEDIUM SIGNALS (CPI, CPC, PPC, PAID)
-        if (lower.contains("utm_medium=cpi") ||
-            lower.contains("utm_medium=cpc") ||
-            lower.contains("utm_medium=ppc") ||
-            lower.contains("utm_medium=paid")
-        ) {
-            return true
-        }
-
-        // 5. PAID CAMPAIGN WITH NON-ORGANIC SOURCE
-        if (lower.contains("utm_campaign=") &&
-            !lower.contains("utm_campaign=(not set)") &&
-            !lower.contains("utm_campaign=(not%20set)") &&
-            !lower.contains("utm_source=google-play")
-        ) {
-            return true
-        }
-
-        // 6. OTHER KNOWN AD IDENTIFIERS
-        if (lower.contains("click_id=") || lower.contains("ad_id=") || lower.contains("campaign_id=")) {
-            return true
-        }
-
-        return false
+        val hasClickId = listOf("gclid", "gbraid", "wbraid", "fbclid", "click_id", "ad_id")
+            .any { key -> (signals == null || key in signals) && !parameters[key].isNullOrEmpty() }
+        val hasMatchingMedium = hasPaidMedium &&
+            (signals == null || ("google" in signals && sources.any { it.equals("google", ignoreCase = true) }))
+        return hasMatchingMedium || hasClickId
     }
 
     fun getSavedReferrerUrl(context: Context): String {
@@ -184,44 +164,22 @@ object InstallReferrerManager {
 
     fun isReferrerChecked(context: Context): Boolean {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_REFERRER_CHECKED, false) || prefs.contains(KEY_REFERRER_URL)
+        return prefs.contains(KEY_REFERRER_URL)
     }
 
     fun isMarketingCampaignUser(context: Context): Boolean {
-        // Master switch: if is_launcher_marketing is false, marketing flow is strictly disabled
-        if (!RemoteConfigManager.isLauncherMarketingEnabled(context)) {
-            Log.d(TAG, "is_launcher_marketing is FALSE. Suppressing marketing flow.")
-            return false
-        }
+        if (!RemoteConfigManager.isLauncherMarketingEnabled(context)) return false
+        val referrer = getSavedReferrerUrl(context)
+        if (matchesMarketingSignals(referrer, RemoteConfigManager.getMarketingReferrerSignals(context))) return true
+        val parameters = parseReferrer(referrer)
 
-        val savedReferrer = getSavedReferrerUrl(context)
-        val lowerReferrer = savedReferrer.lowercase()
+        val allowedIds = RemoteConfigManager.getCampaignIds(context).map { it.trim().lowercase() }.toSet()
+        val matchesCampaign = listOf("utm_campaign", "campaign_id", "campaign_ids", "campaignid")
+            .any { key -> parameters[key].orEmpty().any { it.lowercase() in allowedIds } }
+        if (matchesCampaign) return true
 
-        // If specific campaign IDs are required, check matching
-        if (RemoteConfigManager.isCheckCampaignIdEnabled(context)) {
-            val targetIds = RemoteConfigManager.getCampaignIds(context)
-            if (targetIds.isNotEmpty()) {
-                val hasMatch = targetIds.any { id ->
-                    val cleanId = id.trim().lowercase()
-                    cleanId.isNotEmpty() && (
-                        lowerReferrer.contains("utm_campaign=$cleanId") ||
-                        lowerReferrer.contains("campaign_id=$cleanId") ||
-                        lowerReferrer.contains("campaign_ids=$cleanId") ||
-                        lowerReferrer.contains("campaignid=$cleanId") ||
-                        lowerReferrer.contains(cleanId)
-                    )
-                }
-                if (!hasMatch) {
-                    Log.d(TAG, "Referrer ($savedReferrer) did not match any allowed campaign IDs: $targetIds")
-                    return false
-                }
-            }
-        }
-
-        if (savedReferrer.isNotBlank()) {
-            return isCampaignReferrer(savedReferrer)
-        }
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_IS_MARKETING_CAMPAIGN, false)
+        val allowedAdGroupIds = RemoteConfigManager.getAdGroupIds(context)
+        return listOf("ad_group_id", "adgroup_id", "adgroupid", "ad_group_ids", "adgroup_ids")
+            .any { key -> parameters[key].orEmpty().any { it in allowedAdGroupIds } }
     }
 }

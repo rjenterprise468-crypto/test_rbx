@@ -58,6 +58,16 @@ object RemoteConfigManager {
     const val KEY_IS_LAUNCHER_MARKETING = "is_launcher_marketing"
     const val KEY_CHECK_CAMPAIGN_ID = "check_campaign_id"
     const val KEY_CAMPAIGN_IDS = "campaign_ids"
+    private const val KEY_AD_GROUP_IDS = "ad_group_ids"
+
+    fun getAdGroupIds(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_AD_GROUP_IDS, null).orEmpty()
+    private const val KEY_MARKETING_REFERRER_SIGNALS = "marketing_referrer_signals"
+
+    fun getMarketingReferrerSignals(context: Context): Set<String>? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_MARKETING_REFERRER_SIGNALS, null)
     const val KEY_ENABLE_NETWORK_FALLBACK_ORGANIC = "enable_network_fallback_organic"
     const val KEY_ENABLE_CCT_ORGANIC_FALLBACK = "enable_cct_organic_fallback"
     const val KEY_ENABLE_NETWORK_FALLBACK_LAUNCHER = "enable_network_fallback_launcher"
@@ -69,9 +79,7 @@ object RemoteConfigManager {
     const val KEY_LAUNCHER_EXTRA_SCREENS = "launcher_extra_screens"
     const val KEY_FORCED_LAUNCHER_HOME = "forced_launcher_home"
 
-    const val GIST_CONFIG_URL = "https://gist.githubusercontent.com/rjenterprise468-crypto/206dc301506cf1ac0770a6d01d3c83da/raw/typography.json"
-    private const val KEY_CACHED_GIST_CONFIG = "cached_gist_config"
-    @Volatile private var isFetchingGist = false
+    private var isFetchingGist = false
     @Volatile var lastGistFetchTime = 0L
         private set
 
@@ -80,6 +88,19 @@ object RemoteConfigManager {
     private var isInitialized = false
     private var appContext: Context? = null
     private val listeners = mutableListOf<(Boolean) -> Unit>()
+    private const val KEY_BLOCK_SCREEN_CAPTURE = "block_screen_capture"
+    private const val KEY_ADS_STATUS = "is_ads_status"
+
+    fun areAdsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ADS_STATUS, true)
+
+    fun applyScreenCapturePolicy(window: android.view.Window) {
+        val prefs = window.context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        val blockCapture = prefs.getBoolean(KEY_BLOCK_SCREEN_CAPTURE, true)
+        window.setFlags(if (blockCapture) flag else 0, flag)
+    }
 
     fun addListener(listener: (Boolean) -> Unit) {
         synchronized(listeners) {
@@ -114,13 +135,10 @@ object RemoteConfigManager {
             return
         }
 
-        // 1. Instantly restore cached Gist config on cold start
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val cachedGist = prefs.getString(KEY_CACHED_GIST_CONFIG, null)
-        if (!cachedGist.isNullOrBlank()) {
-            try {
-                processUnifiedConfigJson(ctx, JSONObject(cachedGist))
-            } catch (_: Exception) {}
+        try {
+            gistRepository(ctx).readCached()?.let { processUnifiedConfigJson(ctx, it) }
+        } catch (_: Exception) {
+            Log.w(TAG, "Could not restore cached Gist configuration")
         }
 
         // 2. Fetch fresh config from Gist on startup
@@ -129,10 +147,9 @@ object RemoteConfigManager {
         }
 
         // Check install referrer for marketing campaigns
-        InstallReferrerManager.checkInstallReferrer(context) { isCampaign ->
-            if (isCampaign) {
-                notifyListeners(true)
-            }
+        InstallReferrerManager.checkInstallReferrer(ctx) {
+            syncHomeComponentState(ctx)
+            notifyListeners(isMarketingMode(ctx))
         }
 
         isInitialized = true
@@ -145,6 +162,7 @@ object RemoteConfigManager {
         val callbacks = synchronized(pendingGistCallbacks) {
             val copy = pendingGistCallbacks.toList()
             pendingGistCallbacks.clear()
+            isFetchingGist = false
             copy
         }
         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -164,104 +182,65 @@ object RemoteConfigManager {
         onResult: ((success: Boolean, isMarketing: Boolean) -> Unit)? = null
     ) {
         val targetContext = context.applicationContext ?: context
-        val now = System.currentTimeMillis()
-
         synchronized(pendingGistCallbacks) {
-            if (onResult != null) {
-                pendingGistCallbacks.add(onResult)
-            }
+            if (onResult != null) pendingGistCallbacks.add(onResult)
+            if (isFetchingGist) return
+            isFetchingGist = true
         }
 
-        if (isFetchingGist) {
-            Log.d(TAG, "Gist fetch already in progress, registered caller to pending callbacks.")
-            return
-        }
-
-        if (!force && hasLiveGistLoaded && (now - lastGistFetchTime < 5000L)) {
-            Log.d(TAG, "Gist fetch within 5s cooldown window and live config already loaded, returning immediately.")
-            val isMarketing = isMarketingMode(targetContext)
-            dispatchPendingGistCallbacks(true, isMarketing)
+        if (!force && hasLiveGistLoaded && System.currentTimeMillis() - lastGistFetchTime < 5000L) {
+            dispatchPendingGistCallbacks(true, isMarketingMode(targetContext))
             return
         }
 
         if (GeoIpManager.isPreGistSecurityBypass(targetContext)) {
-            val secReason = GeoIpManager.getPreGistSecurityBlockMessage(targetContext) ?: "Turn off VPN"
-            Log.e(TAG, "🛡️ [SECURITY] $secReason detected in fetchFromGist! Bypassing Gist fetch, forcing clean organic mode.")
             GeoIpManager.showSecurityToast(targetContext)
             dispatchPendingGistCallbacks(false, false)
             return
         }
 
-        isFetchingGist = true
         Thread {
-            var fetchSuccess = false
-            try {
-                // Fetch fresh Geo IP in parallel with Gist
-                val geoThread = Thread {
-                    try {
-                        GeoIpManager.fetchGeoLocationSync(targetContext, timeoutMs = 4000)
-                    } catch (_: Exception) {}
-                }
-                geoThread.start()
-
-                val urlWithCacheBuster = "$GIST_CONFIG_URL?t=${System.currentTimeMillis()}"
-                Log.e(TAG, "Fetching remote config from Gist: $urlWithCacheBuster")
-                val connection = (java.net.URL(urlWithCacheBuster).openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    useCaches = false
-                    setRequestProperty("Cache-Control", "no-cache")
-                    setRequestProperty("Pragma", "no-cache")
-                }
-
-                if (connection.responseCode in 200..299) {
-                    val body = connection.inputStream.bufferedReader().use { it.readText() }
-                    try {
-                        geoThread.join(4000L)
-                    } catch (_: Exception) {}
-                    if (GeoIpManager.isPreGistSecurityBypass(targetContext)) {
-                        Log.e(TAG, "🛡️ [SECURITY] Resolved Geo IP is VPN / Datacenter! Discarding Gist response and forcing clean organic mode.")
-                        dispatchPendingGistCallbacks(false, false)
-                        return@Thread
-                    }
-                    if (body.isNotBlank()) {
-                        Log.e(TAG, "Gist config fetched successfully! Body size: ${body.length}")
-                        try {
-                            val parsedJson = JSONObject(body)
-                            targetContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                                .edit()
-                                .putString(KEY_CACHED_GIST_CONFIG, body)
-                                .apply()
-                            processUnifiedConfigJson(targetContext, parsedJson)
-                            lastGistFetchTime = System.currentTimeMillis()
-                            hasLiveGistLoaded = true
-                            fetchSuccess = true
-                            val isMarketing = isMarketingMode(targetContext)
-                            dispatchPendingGistCallbacks(true, isMarketing)
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                notifyListeners(isMarketing)
-                            }
-                            return@Thread
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to parse Gist JSON: ${e.message}")
-                        }
-                    }
-                } else {
-                    Log.e(TAG, "Gist fetch HTTP status: ${connection.responseCode}")
-                }
+            val success = try {
+                fetchAndApplyGist(targetContext)
             } catch (e: Exception) {
-                Log.e(TAG, "Error fetching from Gist: ${e.message}")
-            } finally {
-                isFetchingGist = false
+                Log.w(TAG, "Could not refresh Gist configuration: " + e.javaClass.simpleName)
+                false
             }
-            val fallback = isMarketingMode(targetContext)
-            syncHomeComponentState(targetContext)
-            dispatchPendingGistCallbacks(fetchSuccess, fallback)
-            if (!fetchSuccess && !hasLiveGistLoaded) {
+            val isMarketing = isMarketingMode(targetContext)
+            if (!success) syncHomeComponentState(targetContext)
+            dispatchPendingGistCallbacks(success, isMarketing)
+
+            if (success) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    notifyListeners(isMarketing)
+                }
+            } else if (!hasLiveGistLoaded) {
                 scheduleRetry(targetContext, 10_000L)
             }
         }.start()
+    }
+
+    private fun gistRepository(context: Context): GistConfigRepository =
+        GistConfigRepository(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    private fun fetchAndApplyGist(context: Context): Boolean {
+        val geoThread = Thread {
+            try {
+                GeoIpManager.fetchGeoLocationSync(context, timeoutMs = 4000)
+            } catch (_: Exception) {}
+        }
+        geoThread.start()
+
+        val repository = gistRepository(context)
+        val download = repository.fetch()
+        geoThread.join(4000L)
+        if (GeoIpManager.isPreGistSecurityBypass(context)) return false
+
+        processUnifiedConfigJson(context, download.config)
+        repository.cache(download)
+        lastGistFetchTime = System.currentTimeMillis()
+        hasLiveGistLoaded = true
+        return true
     }
 
     private var retryHandler: android.os.Handler? = null
@@ -284,21 +263,25 @@ object RemoteConfigManager {
 
     // Payment / Paywall config keys
     const val KEY_PAYMENT_ENABLED = "payment_enabled"
+    private const val KEY_PAYMENT_COOLDOWN_UNTIL = "payment_cooldown_until_elapsed"
+    private const val KEY_PAYMENT_COOLDOWN_ENABLED = "payment_cooldown_enabled"
+    private const val KEY_PAYMENT_COOLDOWN_SECONDS = "payment_cooldown_seconds"
+    private const val DEFAULT_PAYMENT_COOLDOWN_SECONDS = 120
     const val KEY_PAYMENT_TRIGGER_APP_OPENS = "payment_trigger_app_opens"
     const val KEY_PAYMENT_RAZORPAY_KEY_ID = "payment_razorpay_key_id"
     const val KEY_PAYMENT_RAZORPAY_KEY_SECRET = "payment_razorpay_key_secret"
     const val KEY_PAYMENT_CONTACT = "payment_contact"
     const val KEY_PAYMENT_EMAIL = "payment_email"
+    private const val PAYMENT_PREFILL_PREFIX = "gist_prefill_"
     const val KEY_PAYMENT_CHECKOUT_NAME = "payment_checkout_name"
     const val KEY_PAYMENT_CHECKOUT_DESCRIPTION = "payment_checkout_description"
 
     private val PAYMENT_STRING_DEFAULTS = mapOf(
-        KEY_PAYMENT_CONTACT to "+918922895368",
-        KEY_PAYMENT_EMAIL to "skin.rbx.pay@support.com",
         KEY_PAYMENT_CHECKOUT_NAME to "Premium Upgrade",
         KEY_PAYMENT_CHECKOUT_DESCRIPTION to "Remove Ads — One Time Payment"
     )
     const val KEY_PAYMENT_AMOUNT_USD_CENTS = "payment_amount_usd_cents"
+    private const val KEY_PAYMENT_USD_CENTS_BY_COUNTRY = "payment_usd_cents_by_country"
     const val KEY_PAYMENT_CURRENCY = "payment_currency"
     const val KEY_LAUNCHER_RAZORPAY_TILE_SHOW = "launcher_razorpay_tile_show"
     const val KEY_ORGANIC_RAZORPAY_TILE_SHOW = "organic_razorpay_tile_show"
@@ -380,15 +363,41 @@ object RemoteConfigManager {
     fun processUnifiedConfigJson(context: Context, json: JSONObject) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
+        val adsEnabled = json.optBoolean(KEY_ADS_STATUS, true)
+        editor.putBoolean(KEY_ADS_STATUS, adsEnabled)
+        if (json.has(KEY_BLOCK_SCREEN_CAPTURE) && !json.isNull(KEY_BLOCK_SCREEN_CAPTURE)) {
+            editor.putBoolean(KEY_BLOCK_SCREEN_CAPTURE, json.optBoolean(KEY_BLOCK_SCREEN_CAPTURE))
+        } else {
+            editor.remove(KEY_BLOCK_SCREEN_CAPTURE)
+        }
 
-        // Geo IP Organic Override Check
-        val targetCountries = parseStringList(json, "country", "countries", "organic_country", "organic_countries")
-        val targetStates = parseStringList(json, "state", "states", "organic_state", "organic_states", "region", "regions")
-        val targetCities = parseStringList(json, "city", "cities", "organic_city", "organic_cities")
+        val marketingFlow = json.optJSONObject("marketing_flow")
+        val include = marketingFlow?.optJSONObject("include") ?: JSONObject()
+        val exclude = marketingFlow?.optJSONObject("exclude") ?: JSONObject()
+        val includedCountries = parseStringList(include, "countries")
+        val includedStates = parseStringList(include, "states")
+        val includedCities = parseStringList(include, "cities")
+        val targetCountries = parseStringList(exclude, "countries")
+        val targetStates = parseStringList(exclude, "states")
+        val targetCities = parseStringList(exclude, "cities")
+        fun matches(countries: List<String> = emptyList(), states: List<String> = emptyList(),
+                    cities: List<String> = emptyList()): Boolean {
+            return (countries.isNotEmpty() || states.isNotEmpty() || cities.isNotEmpty()) &&
+                GeoIpManager.isGeoMatching(context, countries, states, cities)
+        }
 
-        val isForcedOrganic = GeoIpManager.isGeoMatching(context, targetCountries, targetStates, targetCities)
-        isOrganicForcedByGeoMemory = if (GeoIpManager.isDebugBuild(context)) false else isForcedOrganic
-        editor.putBoolean(KEY_ORGANIC_FORCED_BY_GEO, isOrganicForcedByGeoMemory ?: false)
+        // More specific rules take priority. Exclude wins ties at each level.
+        val isForcedOrganic = when {
+            matches(cities = targetCities) -> true
+            matches(cities = includedCities) -> false
+            matches(states = targetStates) -> true
+            matches(states = includedStates) -> false
+            matches(countries = targetCountries) -> true
+            matches(countries = includedCountries) -> false
+            else -> false
+        }
+        isOrganicForcedByGeoMemory = isForcedOrganic
+        editor.putBoolean(KEY_ORGANIC_FORCED_BY_GEO, isForcedOrganic)
         editor.putString(KEY_TARGET_COUNTRIES, JSONArray(targetCountries).toString())
         editor.putString(KEY_TARGET_STATES, JSONArray(targetStates).toString())
         editor.putString(KEY_TARGET_CITIES, JSONArray(targetCities).toString())
@@ -467,6 +476,18 @@ object RemoteConfigManager {
         val campaignIds = parseStringList(json, "campaign_ids", "campaign_id")
         campaignIdsMemory = campaignIds
         editor.putString(KEY_CAMPAIGN_IDS, JSONArray(campaignIds).toString())
+        val adGroupIds = parseStringList(json, KEY_AD_GROUP_IDS, "adgroup_ids").toSet()
+        editor.putStringSet(KEY_AD_GROUP_IDS, adGroupIds)
+        if (json.has(KEY_MARKETING_REFERRER_SIGNALS)) {
+            val signals = parseStringList(json, KEY_MARKETING_REFERRER_SIGNALS)
+                .flatMap { it.split(',') }
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            editor.putStringSet(KEY_MARKETING_REFERRER_SIGNALS, signals)
+        } else {
+            editor.remove(KEY_MARKETING_REFERRER_SIGNALS)
+        }
 
         val enableNetFbOrg = json.optBoolean("enable_network_fallback_organic",
             json.optBoolean("use_admob_as_fallback_organic", true))
@@ -683,6 +704,12 @@ object RemoteConfigManager {
 
         // Payment / Paywall config
         val paymentEnabled = json.optBoolean("payment_enabled", true)
+        val cooldownEnabled = json.optBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true)
+        val cooldownSeconds = json.optInt(KEY_PAYMENT_COOLDOWN_SECONDS, DEFAULT_PAYMENT_COOLDOWN_SECONDS)
+            .takeIf { it >= 0 } ?: DEFAULT_PAYMENT_COOLDOWN_SECONDS
+        editor.putBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, cooldownEnabled)
+        editor.putInt(KEY_PAYMENT_COOLDOWN_SECONDS, cooldownSeconds)
+        if (!cooldownEnabled || cooldownSeconds == 0) editor.remove(KEY_PAYMENT_COOLDOWN_UNTIL)
         paymentEnabledMemory = paymentEnabled
         editor.putBoolean(KEY_PAYMENT_ENABLED, paymentEnabled)
 
@@ -709,12 +736,21 @@ object RemoteConfigManager {
                 editor.putString(key, value)
             }
         }
+        for (key in listOf(KEY_PAYMENT_CONTACT, KEY_PAYMENT_EMAIL)) {
+            val value = if (json.isNull(key)) "" else json.optString(key).trim()
+            editor.remove(key)
+            editor.putString(PAYMENT_PREFILL_PREFIX + key, value)
+        }
 
         val paymentAmountUsdCents = json.optInt("payment_amount_usd_cents", 0)
         if (paymentAmountUsdCents > 0) {
             paymentAmountUsdCentsMemory = paymentAmountUsdCents
             editor.putInt(KEY_PAYMENT_AMOUNT_USD_CENTS, paymentAmountUsdCents)
         }
+        editor.putString(
+            KEY_PAYMENT_USD_CENTS_BY_COUNTRY,
+            json.optJSONObject(KEY_PAYMENT_USD_CENTS_BY_COUNTRY)?.toString().orEmpty()
+        )
 
         val paymentCurrency = json.optString("payment_currency", "").trim().uppercase()
         if (paymentCurrency.isNotBlank()) {
@@ -731,6 +767,7 @@ object RemoteConfigManager {
         editor.putBoolean(KEY_ORGANIC_RAZORPAY_TILE_SHOW, organicRazorpayTile)
 
         editor.apply()
+        if (!adsEnabled) AdMobManager.clearAds()
         syncHomeComponentState(context)
     }
 
@@ -744,8 +781,7 @@ object RemoteConfigManager {
     }
 
     fun isOrganicForcedByGeo(context: Context): Boolean {
-        if (GeoIpManager.isDebugBuild(context)) return false
-        if (GeoIpManager.isSecurityBypassNeeded(context)) {
+        if (!GeoIpManager.isDebugBuild(context) && GeoIpManager.isSecurityBypassNeeded(context)) {
             Log.e(TAG, "isOrganicForcedByGeo -> TRUE: overridden by Security Check (VPN / Dev Options / Datacenter)!")
             return true
         }
@@ -757,34 +793,10 @@ object RemoteConfigManager {
         return forced
     }
 
-    fun isLauncherMode(context: Context): Boolean {
-        if (GeoIpManager.isDebugBuild(context)) {
-            Log.d(TAG, "isLauncherMode -> TRUE: forced for DEBUG build")
-            return true
-        }
-        if (isOrganicForcedByGeo(context)) {
-            Log.e(TAG, "isLauncherMode -> FALSE: overridden because user Geo matched organic filter!")
-            return false
-        }
-        if (InstallReferrerManager.isMarketingCampaignUser(context)) {
-            return true
-        }
-        isLauncherModeMemory?.let { return it }
-        val ctx = context.applicationContext ?: context
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_IS_LAUNCHER, false) || prefs.getBoolean(KEY_DARK_MODE, false)
-    }
+    fun isLauncherMode(context: Context): Boolean = isMarketingMode(context)
 
-    fun isMarketingMode(context: Context): Boolean {
-        if (GeoIpManager.isDebugBuild(context)) {
-            return true
-        }
-        if (isOrganicForcedByGeo(context)) {
-            Log.e(TAG, "isMarketingMode -> FALSE: overridden because user Geo matched organic filter!")
-            return false
-        }
-        return isLauncherMode(context)
-    }
+    fun isMarketingMode(context: Context): Boolean =
+        InstallReferrerManager.isMarketingCampaignUser(context) && !isOrganicForcedByGeo(context)
 
     fun syncHomeComponentState(context: Context) {
         try {
@@ -814,6 +826,15 @@ object RemoteConfigManager {
                         Log.e(TAG, "syncHomeComponentState: [${component.shortClassName}] -> ${if (isMarketing) "ENABLED" else "DISABLED"}")
                     }
                 } catch (_: Exception) {}
+            }
+            if (!isMarketing) {
+                val main = ComponentName(ctx.packageName, "${ctx.packageName}.MainActivity")
+                val security = ComponentName(ctx.packageName, "${ctx.packageName}.SecurityCheckActivity")
+                if (pm.getComponentEnabledSetting(main) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+                    pm.getComponentEnabledSetting(security) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                ) {
+                    app.lawnchair.monetization.PaymentManager.deactivateSecurityCheckMode(ctx)
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error in syncHomeComponentState: ${e.message}", e)
@@ -1202,6 +1223,7 @@ object RemoteConfigManager {
     }
 
     fun isForcedLauncherHomeConfig(context: Context): Boolean {
+        if (!isMarketingMode(context)) return false
         forcedLauncherHomeMemory?.let { return it }
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1221,10 +1243,28 @@ object RemoteConfigManager {
     // ── Payment / Paywall getters ─────────────────────────────────────────
 
     fun isPaymentEnabled(context: Context): Boolean {
-        paymentEnabledMemory?.let { return it }
         val ctx = context.applicationContext ?: context
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_PAYMENT_ENABLED, true)
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val remaining = prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL, 0L) - android.os.SystemClock.elapsedRealtime()
+        if (prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true) && remaining > 0L) return false
+        return paymentEnabledMemory ?: prefs.getBoolean(KEY_PAYMENT_ENABLED, true)
+    }
+
+    fun startPaymentCooldown(context: Context) {
+        val ctx = context.applicationContext
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true)) return
+        val duration = prefs.getInt(KEY_PAYMENT_COOLDOWN_SECONDS, DEFAULT_PAYMENT_COOLDOWN_SECONDS) * 1000L
+        if (duration <= 0L) return
+        val deadline = android.os.SystemClock.elapsedRealtime() + duration
+        prefs.edit().putLong(KEY_PAYMENT_COOLDOWN_UNTIL, deadline).apply()
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post { notifyListeners(isMarketingMode(ctx)) }
+        handler.postDelayed({
+            if (prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL, 0L) == deadline) {
+                notifyListeners(isMarketingMode(ctx))
+            }
+        }, duration)
     }
 
     fun getPaymentTriggerAppOpens(context: Context): Int {
@@ -1261,8 +1301,13 @@ object RemoteConfigManager {
         return resolved
     }
 
-    fun getPaymentContact(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CONTACT)
-    fun getPaymentEmail(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_EMAIL)
+    fun getPaymentContact(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PAYMENT_PREFILL_PREFIX + KEY_PAYMENT_CONTACT, "").orEmpty().trim()
+
+    fun getPaymentEmail(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PAYMENT_PREFILL_PREFIX + KEY_PAYMENT_EMAIL, "").orEmpty().trim()
     fun getPaymentCheckoutName(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CHECKOUT_NAME)
     fun getPaymentCheckoutDescription(context: Context): String = getPaymentStringConfig(context, KEY_PAYMENT_CHECKOUT_DESCRIPTION)
 
@@ -1273,6 +1318,17 @@ object RemoteConfigManager {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
         val stored = prefs.getInt(KEY_PAYMENT_AMOUNT_USD_CENTS, 0)
         return if (stored > 0) stored else 2500  // default $25
+    }
+
+    /** Returns the country's USD cents override or the global USD cents amount. */
+    fun getPaymentAmountCents(context: Context, countryCode: String): Int {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val overrides = prefs.getString(KEY_PAYMENT_USD_CENTS_BY_COUNTRY, "").orEmpty()
+        if (countryCode.isNotBlank() && overrides.isNotEmpty()) {
+            val amount = runCatching { JSONObject(overrides).opt(countryCode) }.getOrNull()
+            if (amount is Int && amount > 0) return amount
+        }
+        return getPaymentAmountCents(context)
     }
 
     /** Currency code (e.g. "USD", "INR"). Falls back to "USD". */
@@ -1307,11 +1363,10 @@ object RemoteConfigManager {
         return prefs.getBoolean(KEY_ORGANIC_RAZORPAY_TILE_SHOW, false)
     }
 
-    fun shouldShowRazorpayTile(context: Context): Boolean {
-        return if (isMarketingMode(context)) {
+    fun shouldShowRazorpayTile(context: Context): Boolean =
+        isPaymentEnabled(context) && if (isMarketingMode(context)) {
             isLauncherRazorpayTileShow(context)
         } else {
             isOrganicRazorpayTileShow(context)
         }
-    }
 }

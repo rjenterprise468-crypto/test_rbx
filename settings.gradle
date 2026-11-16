@@ -45,7 +45,8 @@ dependencyResolutionManagement {
 }
 
 enableFeaturePreview("STABLE_CONFIGURATION_CACHE")
-enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")
+
+rootProject.name = "Skin and Clothes for RBX"
 
 include ':iconloaderlib'
 project(':iconloaderlib').projectDir = new File(rootDir, 'platform_frameworks_libs_systemui/iconloaderlib')
@@ -74,3 +75,5 @@ include ':compatLib:compatLibVT'
 include ':compatLib:compatLibVU'
 
 include ':baseline-profile'
+
+include ':app', ':launcher', ':ads-sdk'

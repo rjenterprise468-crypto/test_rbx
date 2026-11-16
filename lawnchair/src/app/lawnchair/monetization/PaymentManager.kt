@@ -1,4 +1,3 @@
-
 package app.lawnchair.monetization
 
 import android.content.ComponentName
@@ -6,8 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.util.Log
+import app.lawnchair.analytics.AppJourneyAnalytics
 import app.lawnchair.config.RemoteConfigManager
-import app.lawnchair.util.isDefaultLauncher
 
 /**
  * PaymentManager — tracks app-open count and manages mandatory paywall state.
@@ -64,12 +63,9 @@ object PaymentManager {
      */
     fun incrementAppOpenCount(context: Context, pkg: String? = null) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var onbDone = prefs.getBoolean("onboarding_done", false)
-        if (!onbDone && context.isDefaultLauncher() && app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(context)) {
-            onbDone = true
-            prefs.edit().putBoolean("onboarding_done", true).apply()
-        }
-        if (!onbDone) return  // don't count during onboarding
+        val onbDone = prefs.getBoolean("onboarding_done", false)
+        val profDone = prefs.getBoolean("profiling_done", false)
+        if (!onbDone || !profDone) return  // don't count during onboarding
 
         val now = System.currentTimeMillis()
         if (pkg != null && pkg == lastIncrementPkg && now - lastIncrementMs < 2000L) {
@@ -83,14 +79,8 @@ object PaymentManager {
 
         val current = prefs.getInt(KEY_APP_OPEN_COUNT, 0)
         val next = current + 1
-        val editor = prefs.edit().putInt(KEY_APP_OPEN_COUNT, next)
-        val threshold = RemoteConfigManager.getPaymentTriggerAppOpens(context)
-        if (next >= threshold) {
-            editor.putBoolean("onboarding_done", true)
-            editor.putBoolean("profiling_done", true)
-        }
-        editor.apply()
-        Log.i(TAG, "Outside app open count: $next (pkg=$pkg)")
+        prefs.edit().putInt(KEY_APP_OPEN_COUNT, next).apply()
+        Log.d(TAG, "Outside app open count: $next (pkg=$pkg)")
     }
 
     // ── Payment state queries ─────────────────────────────────────────────
@@ -126,6 +116,7 @@ object PaymentManager {
      * This is called on every launcher onResume (post-onboarding).
      */
     fun shouldShowPaywall(context: Context): Boolean {
+        if (!RemoteConfigManager.isMarketingMode(context)) return false
         // Guard: payment feature must be enabled in remote config
         if (!RemoteConfigManager.isPaymentEnabled(context)) {
             return false
@@ -138,18 +129,15 @@ object PaymentManager {
 
         // Guard: onboarding must be complete
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        var onbDone = prefs.getBoolean("onboarding_done", false)
-        if (!onbDone && context.isDefaultLauncher() && app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(context)) {
-            onbDone = true
-            prefs.edit().putBoolean("onboarding_done", true).apply()
-        }
-        if (!onbDone) return false
+        val onbDone = prefs.getBoolean("onboarding_done", false)
+        val profDone = prefs.getBoolean("profiling_done", false)
+        if (!onbDone || !profDone) return false
 
         // Check threshold
         val openCount = prefs.getInt(KEY_APP_OPEN_COUNT, 0)
         val threshold = RemoteConfigManager.getPaymentTriggerAppOpens(context)
         val shouldShow = openCount >= threshold
-        Log.i(TAG, "shouldShowPaywall: openCount=$openCount, threshold=$threshold, show=$shouldShow")
+        Log.d(TAG, "shouldShowPaywall: openCount=$openCount, threshold=$threshold, show=$shouldShow")
         return shouldShow
     }
 
@@ -174,17 +162,20 @@ object PaymentManager {
     /**
      * Shows the paywall dialogue directly. Safe to call from background service or activity.
      */
-    fun showPaywall(context: Context) {
+    fun showPaywall(context: Context, source: String = "unknown") {
+        if (isRazorpayCheckoutOpen) return
+        if (!RemoteConfigManager.isMarketingMode(context) || !RemoteConfigManager.isPaymentEnabled(context)) return
         try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit()
-                .putBoolean("onboarding_done", true)
-                .putBoolean("profiling_done", true)
-                .apply()
-
-            val intent = Intent(context, app.lawnchair.game.PaymentActivity::class.java).apply {
+            AppJourneyAnalytics.event(
+                context, "paywall_shown",
+                "source" to source,
+                "app_open_count" to prefs.getInt(KEY_APP_OPEN_COUNT, 0),
+                "threshold" to RemoteConfigManager.getPaymentTriggerAppOpens(context),
+                "launch_mode" to "mandatory"
+            )
+            val intent = Intent(context, app.lawnchair.LawnchairApp.instance.paymentActivityClass).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
                         Intent.FLAG_ACTIVITY_SINGLE_TOP or
                         Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
                         Intent.FLAG_ACTIVITY_TASK_ON_HOME

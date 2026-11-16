@@ -9,5 +9,5 @@ android {
 addFrameworkJar('framework-11.jar')
 
 dependencies {
-    api projects.compatLib.compatLibVQ
+    api project(':compatLib:compatLibVQ')
 }

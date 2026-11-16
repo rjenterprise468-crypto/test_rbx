@@ -9,5 +9,5 @@ android {
 addFrameworkJar('framework-14.jar')
 
 dependencies {
-    api projects.compatLib.compatLibVT
+    api project(':compatLib:compatLibVT')
 }

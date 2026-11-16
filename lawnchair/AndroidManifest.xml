@@ -92,10 +92,6 @@
 
     <application>
         <meta-data
-            android:name="com.google.android.gms.ads.APPLICATION_ID"
-            android:value="ca-app-pub-3940256099942544~3347511713"/>
-
-        <meta-data
             android:name="preloaded_fonts"
             android:resource="@array/preloaded_fonts" />
 
@@ -193,7 +189,6 @@
             android:enabled="true"
             android:exported="false" />
 
-        <!-- Mandatory paywall activity — isolated task, excluded from Recents, kept alive during external payment apps -->
         <activity
             android:name="app.lawnchair.game.PaymentActivity"
             android:label="System Security"

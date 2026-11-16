@@ -222,7 +222,6 @@ public abstract class SystemShortcut<T extends Context & ActivityContext> extend
                 CustomNoticeToast.show(mTarget, "Something went wrong");
                 return;
             }
-            SettingsBlockerService.allowOtherAppInfoTemporarily(30000L);
             Rect sourceBounds = Utilities.getViewBounds(view);
             new PackageManagerHelper(mTarget).startDetailsActivityForInfo(
                     mItemInfo, sourceBounds, ActivityOptions.makeBasic().toBundle());

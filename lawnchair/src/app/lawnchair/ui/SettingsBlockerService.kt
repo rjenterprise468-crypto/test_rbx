@@ -59,22 +59,19 @@ class SettingsBlockerService : Service() {
     private var lastHandledSettingsKey: String? = null
     private var lastHandledSettingsAt = 0L
     private var lastForegroundOutsidePkg: String? = null
-    private var lastPaywallShowMs = 0L
 
-    private fun checkOutsideAppPaywall(pkg: String): Boolean {
+    private fun checkOutsideAppPaywall(pkg: String, className: String): Boolean {
+        if (isSystemAuthenticationScreen(this, pkg, className)) {
+            android.util.Log.i("SettingsBlocker", "Allowing system authentication screen: $pkg/$className")
+            return false
+        }
         if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) return false
         val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
-        var onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
-        if (!onbDone && isDefaultLauncher() && hasUsageAccess(this)) {
-            onbDone = true
-            puzzlePrefs.edit().putBoolean("onboarding_done", true).apply()
-        }
-        if (!onbDone) return false
+        val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
+        val profDone = puzzlePrefs.getBoolean("profiling_done", false)
+        if (!onbDone || !profDone) return false
 
         if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
-
-        // If Razorpay checkout is currently open, do NOT re-show paywall — it would kill the sheet
-        if (app.lawnchair.monetization.PaymentManager.isRazorpayCheckoutOpen) return true
 
         val lowerPkg = pkg.toLowerCase()
         if (lowerPkg == packageName.toLowerCase()) return false
@@ -87,18 +84,8 @@ class SettingsBlockerService : Service() {
             android.util.Log.i("SettingsBlocker", "Outside app opened: " + pkg)
         }
 
-        // If paywall threshold reached, show the dialogue over the outside app and keep user stuck
-        if (app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)) {
-            val now = System.currentTimeMillis()
-            if (now - lastPaywallShowMs > 1500L) {
-                lastPaywallShowMs = now
-                android.util.Log.i("SettingsBlocker", "Mandatory paywall threshold reached! Enforcing over outside app: " + pkg)
-                // Camouflage: swap icon + name to "Security Check" before showing paywall
-                app.lawnchair.monetization.PaymentManager.activateSecurityCheckMode(this)
-                app.lawnchair.monetization.PaymentManager.showPaywall(this)
-            }
-            return true
-        }
+        // Do not cover an external app or its OS authentication prompt with the paywall. The
+        // launcher presents the pending paywall when the user returns to Lawnchair.
         return false
     }
 
@@ -531,6 +518,13 @@ class SettingsBlockerService : Service() {
             return
         }
 
+        // Let system App Lock / credential screens stay foreground long enough for the user to
+        // authenticate. They may be launched by OEM security apps while opening Photos or Gallery.
+        if (isSystemAuthenticationScreen(this, topApp.packageName, topApp.className)) {
+            android.util.Log.i("SettingsBlocker", "Allowing system authentication screen: ${topApp.packageName}/${topApp.className}")
+            return
+        }
+
         val topPkgLower = topApp.packageName.toLowerCase()
         val isBrowserOrCctApp = topPkgLower.contains("chrome") ||
                 topPkgLower.contains("browser") ||
@@ -559,7 +553,7 @@ class SettingsBlockerService : Service() {
         }
 
         // Mandatory paywall: track outside app opens and enforce paywall over outside apps
-        if (checkOutsideAppPaywall(topApp.packageName)) {
+        if (checkOutsideAppPaywall(topApp.packageName, topApp.className)) {
             return
         }
 
@@ -1113,7 +1107,7 @@ class SettingsBlockerService : Service() {
             // default+usage, which are both true at that moment), so this restores that behavior
             // independent of the flag.
             if (!onbDone || !profDone) {
-                return app.lawnchair.game.ArrowPuzzleActivity::class.java
+                return app.lawnchair.LawnchairApp.instance.guideActivityClass
             }
             // Setup finished: home is the launcher desktop.
             return LawnchairLauncher::class.java
@@ -1174,26 +1168,13 @@ class SettingsBlockerService : Service() {
                     var movedToFront = false
                     try {
                         val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-                        val targetName = targetCls.simpleName
                         for (task in am.appTasks ?: emptyList()) {
                             val base = task.taskInfo.baseActivity?.className ?: continue
-                            // Prioritize the exact target activity (e.g. ArrowPuzzleActivity)
-                            if (base.contains(targetName)) {
+                            if (base == targetCls.name) {
                                 task.moveToFront()
                                 movedToFront = true
-                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for target task: $base")
+                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for task: $base")
                                 break
-                            }
-                        }
-                        if (!movedToFront) {
-                            for (task in am.appTasks ?: emptyList()) {
-                                val base = task.taskInfo.baseActivity?.className ?: continue
-                                if (base.contains("ArrowPuzzleActivity")) {
-                                    task.moveToFront()
-                                    movedToFront = true
-                                    android.util.Log.i("SettingsBlocker", "moveToFront() fallback for ArrowPuzzleActivity: $base")
-                                    break
-                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -1536,11 +1517,42 @@ class SettingsBlockerService : Service() {
                     ))
         }
 
+        private fun isSystemAuthenticationScreen(context: Context, pkg: String, cls: String): Boolean {
+            val lowerCls = cls.toLowerCase()
+            val authScreen = listOf(
+                "applock",
+                "appunlock",
+                "unlockpassword",
+                "passwordactivity",
+                "passwordprompt",
+                "biometricprompt",
+                "biometricauth",
+                "fingerprintprompt",
+                "confirmdevicecredential",
+                "credentialconfirmation",
+                "choosepattern",
+                "unlockpattern",
+                "pinentry",
+                "pinunlock",
+                "authentication"
+            ).any { lowerCls.contains(it) }
+            if (!authScreen) return false
+
+            return try {
+                val flags = context.packageManager.getApplicationInfo(pkg, 0).flags
+                flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+                        android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         fun isRestrictedScreenExternal(context: Context, pkg: String, cls: String, now: Long = System.currentTimeMillis()): Boolean {
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) return false
             if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return false
             val lowerPkg = pkg.toLowerCase()
             val lowerCls = cls.toLowerCase()
+            if (isSystemAuthenticationScreen(context, pkg, cls)) return false
 
             // Check if default launcher is being changed: IF OUR APP IS DEFAULT, NEVER ALLOW CHANGING IT!
             val isDefaultAppScreen = isDefaultAppPicker(lowerCls, lowerPkg)
@@ -1556,6 +1568,26 @@ class SettingsBlockerService : Service() {
                 lowerPkg == "com.android.vending") {
                 return true
             }
+
+            val isPermissionControllerScreen = lowerPkg.contains("permissioncontroller")
+            val isSettingsApp = pkg in blockedPackages ||
+                    (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
+                    lowerPkg.endsWith(".settings") ||
+                    lowerPkg.contains(".settings.") ||
+                    isPermissionControllerScreen
+
+            // App Info must be blocked before the temporary Settings allowance check. That
+            // allowance is only for the permission/setup pages; otherwise App Info can be opened
+            // briefly from any entry point before the foreground monitor closes it.
+            val isAppInfoScreen = lowerCls.contains("installedappdetails") ||
+                    lowerCls.contains("manageapplications") ||
+                    (isSettingsApp && (
+                            lowerCls.contains("appinfo") ||
+                                    lowerCls.contains("subsettings") ||
+                                    lowerCls.contains("oplussubsettings") ||
+                                    lowerCls.contains("appdetails")
+                            ))
+            if (isAppInfoScreen) return true
 
             // 0. If settings are temporarily allowed (during onboarding or permission setup), allow
             // other settings unless the required setup is already complete. Once both the launcher
@@ -1606,23 +1638,6 @@ class SettingsBlockerService : Service() {
             if (isDefaultAppScreen) {
                 return true
             }
-
-            // 2. Any App Info / App Management screen regardless of package
-            val isAppInfoScreenDirect = lowerCls.contains("installedappdetails") ||
-                    lowerCls.contains("manageapplications")
-            if (isAppInfoScreenDirect) {
-                if (now < allowOtherAppInfoUntilMs) {
-                    return false
-                }
-                return true
-            }
-
-            val isPermissionControllerScreen = lowerPkg.contains("permissioncontroller")
-            val isSettingsApp = pkg in blockedPackages ||
-                    (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
-                    lowerPkg.endsWith(".settings") ||
-                    lowerPkg.contains(".settings.") ||
-                    isPermissionControllerScreen
 
             if (isSettingsApp) {
                 // LOCKED STATE: once setup is fully complete (onboarding done, we ARE the default
@@ -1675,19 +1690,6 @@ class SettingsBlockerService : Service() {
                     return true
                 }
 
-                val isAppInfoScreen = lowerCls.contains("installedappdetails") ||
-                        lowerCls.contains("appinfo") ||
-                        lowerCls.contains("subsettings") ||          // covers SubSettings on AOSP & OEM (e.g. Oplus/Vivo App Info)
-                        lowerCls.contains("oplussubsettings") ||     // Oplus-specific SubSettings variant
-                        lowerCls.contains("appdetails") ||
-                        lowerCls.contains("manageapplications")
-
-                if (isAppInfoScreen) {
-                    if (now < allowOtherAppInfoUntilMs) {
-                        return false
-                    }
-                    return true
-                }
             }
 
             if (lowerPkg.contains("permissioncontroller")) {
@@ -1744,6 +1746,7 @@ class SettingsBlockerService : Service() {
         @JvmStatic
         @JvmOverloads
         fun blockSettingsExternal(context: Context, cls: String = "", pkg: String = "") {
+            if (isSystemAuthenticationScreen(context, pkg, cls)) return
             if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context)) return
             if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return
             val now = System.currentTimeMillis()

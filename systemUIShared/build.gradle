@@ -22,10 +22,10 @@ addFrameworkJar('framework-14.jar')
 compileOnlyCommonJars()
 
 dependencies {
-    compileOnly projects.hiddenApi
-    compileOnly projects.systemUnFold
-    compileOnly projects.systemUIPlugin
-    compileOnly projects.systemUIPluginCore
+    compileOnly project(':hidden-api')
+    compileOnly project(':systemUnFold')
+    compileOnly project(':systemUIPlugin')
+    compileOnly project(':systemUIPluginCore')
 
     implementation "com.google.dagger:hilt-android:$daggerVersion"
     annotationProcessor "com.google.dagger:hilt-compiler:$daggerVersion"

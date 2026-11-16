@@ -13,7 +13,7 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    targetProjectPath = ":"
+    targetProjectPath = ":app"
 
     flavorDimensions += ["app", "recents", "channel"]
     productFlavors {

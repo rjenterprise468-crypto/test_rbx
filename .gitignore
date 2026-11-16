@@ -1,34 +1,81 @@
-db_files
+# ====================================================================
+# Android & Gradle Build Outputs
+# ====================================================================
+.gradle/
+**/build/
+build/
+bin/
+**/gen/
+out/
+.kotlin/
+
+# Native / NDK build outputs
+.cxx/
+.externalNativeBuild/
+
+# Package Files & Binaries
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+lawnWithQuickstep/release/
+
+# ====================================================================
+# Android Studio & IntelliJ IDEA
+# ====================================================================
 *.iml
+.idea/
+*.iws
+*.ipr
+captures/
+.navigation/
+
+# Other IDEs
+.vscode/
+.fleet/
 .project
 .classpath
 .project.properties
-**/gen
-tests/stress/gen
-WallpaperPicker/gen
-WallpaperPicker/.project.properties
-bin
-.idea
-.gradle
-.kotlin
+
+# ====================================================================
+# Local Configuration & Security (DO NOT COMMIT SECRETS)
+# ====================================================================
 local.properties
-build
-.DS_Store
 keystore.properties
 *.jks
-__pycache__
-.vscode
-.fleet
-lawnWithQuickstep/release
-*.apk
-*.aab
-screen.png
-play_store_assets/
-PLAY_STORE_LISTING_TEMPLATE.md
-
-.github/workflows/
+*.keystore
+*.key
+signing.properties
 
 # Firebase Functions secrets
 functions/.env
 functions/node_modules/
 
+# ====================================================================
+# OS & Environment Generated Files
+# ====================================================================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.log
+
+# ====================================================================
+# Project Specific & Temporary Assets
+# ====================================================================
+db_files
+tests/stress/gen
+WallpaperPicker/gen
+WallpaperPicker/.project.properties
+__pycache__/
+*.pyc
+screen.png
+play_store_assets/
+PLAY_STORE_LISTING_TEMPLATE.md
+.github/workflows/

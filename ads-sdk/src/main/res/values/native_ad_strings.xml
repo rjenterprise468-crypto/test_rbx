@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="native_ad_badge">AD</string>
+    <string name="native_ad_sponsored_badge">Ad • Sponsored</string>
+    <string name="native_ad_close_symbol" translatable="false">✕</string>
+    <string name="native_ad_install">Install</string>
+    <string name="native_ad_install_now">Install Now</string>
+    <string name="native_ad_recommended_application">Recommended Application</string>
+</resources>

@@ -23,6 +23,6 @@ compileOnlyCommonJars()
 
 dependencies {
     implementation "androidx.core:core-animation:1.0.0"
-    compileOnly projects.animationlib
+    compileOnly project(':animationlib')
 
 }

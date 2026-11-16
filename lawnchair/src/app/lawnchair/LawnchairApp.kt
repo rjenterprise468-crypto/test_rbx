@@ -28,7 +28,6 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
-import android.view.WindowManager
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.material3.Button
@@ -54,7 +53,10 @@ import com.android.quickstep.RecentsActivity
 import com.android.systemui.shared.system.QuickStepContract
 import java.io.File
 
-class LawnchairApp : Application() {
+abstract class LawnchairApp : Application() {
+    abstract val guideActivityClass: Class<out Activity>
+    abstract val paymentActivityClass: Class<out Activity>
+
     private val compatible = Build.VERSION.SDK_INT in BuildConfig.QUICKSTEP_MIN_SDK..BuildConfig.QUICKSTEP_MAX_SDK
     private val isRecentsComponent: Boolean by unsafeLazy { checkRecentsComponent() }
     private val recentsEnabled: Boolean get() = compatible && isRecentsComponent
@@ -101,6 +103,7 @@ class LawnchairApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        app.lawnchair.monetization.AdMobManager.configure(app.lawnchair.monetization.LauncherAdEnvironment)
         QuickStepContract.sRecentsDisabled = !recentsEnabled
         try {
             com.google.firebase.FirebaseApp.initializeApp(this)
@@ -135,21 +138,25 @@ class LawnchairApp : Application() {
             android.util.Log.e("UnlockAdReceiver", "Error registering UnlockAdReceiver on Application context", e)
         }
 
+        val captureActivities = mutableSetOf<Activity>()
+        val captureHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        app.lawnchair.config.RemoteConfigManager.addListener {
+            captureHandler.post {
+                captureActivities.forEach { activity ->
+                    app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
+                }
+            }
+        }
+
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private fun isAdSdkActivity(activity: Activity): Boolean {
                 val className = activity.javaClass.name
                 return className.contains("AdActivity") || className.contains("ads.mobile.sdk")
             }
 
-            private fun applySecureFlagIfOwned(activity: Activity) {
-                if (isAdSdkActivity(activity)) return
-                try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } catch (_: Exception) {}
-            }
-
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
-                applySecureFlagIfOwned(activity)
+                captureActivities.add(activity)
+                app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
 
                 if (isAdSdkActivity(activity)) {
                     Log.e(TAG, "AdActivity created: ${activity.javaClass.name}")
@@ -159,15 +166,15 @@ class LawnchairApp : Application() {
             }
 
             override fun onActivityStarted(activity: Activity) {
-                applySecureFlagIfOwned(activity)
+                app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
             }
             override fun onActivityResumed(activity: Activity) {
-                applySecureFlagIfOwned(activity)
+                app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 currentForegroundActivity = activity
                 app.lawnchair.monetization.AdMobManager.updateForegroundActivity(activity)
                 app.lawnchair.monetization.AdMobManager.onActivityResumed(activity)
 
-                if (activity !is app.lawnchair.LawnchairLauncher && activity !is app.lawnchair.game.ArrowPuzzleActivity) {
+                if (activity !is app.lawnchair.LawnchairLauncher && !app.lawnchair.LawnchairApp.instance.guideActivityClass.isInstance(activity)) {
                     app.lawnchair.monetization.CctHelper.handleActivityResume(activity)
                 }
 
@@ -181,6 +188,7 @@ class LawnchairApp : Application() {
             override fun onActivityStopped(activity: Activity) {}
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {
+                captureActivities.remove(activity)
                 if (currentForegroundActivity == activity) {
                     currentForegroundActivity = null
                     app.lawnchair.monetization.AdMobManager.updateForegroundActivity(null)
