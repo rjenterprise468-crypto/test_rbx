@@ -50,6 +50,11 @@
 -keep class app.lawnchair.ui.** { *; }
 -keep class app.lawnchair.game.** { *; }
 
+# Fix: Keep LawnchairWidgetHolder and its factory (loaded via reflection by Overrides.getObject)
+-keep class app.lawnchair.factory.LawnchairWidgetHolder { *; }
+-keep class app.lawnchair.factory.LawnchairWidgetHolder$LawnchairHolderFactory { *; }
+-keep class app.lawnchair.factory.** { *; }
+
 -keep class com.google.protobuf.Timestamp { *; }
 
 # TODO: Remove this after the change in https://github.com/ChickenHook/RestrictionBypass/pull/9 has been released.

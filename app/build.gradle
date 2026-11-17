@@ -89,8 +89,14 @@ android {
         }
 
         release {
-            minifyEnabled true
-            shrinkResources true
+            // R8/ProGuard disabled: the modular refactor caused R8 to strip/rename classes loaded by
+            // reflection (launcher overrides, ads-sdk, config models), crashing the release build.
+            // Turning off minify + resource shrinking stops R8 from running at all, which removes
+            // those crashes. Trade-off: larger APK and no obfuscation. Re-enable later with proper
+            // keep rules once verified on device. (shrinkResources requires minifyEnabled=true, so it
+            // must be false here too.)
+            minifyEnabled false
+            shrinkResources false
             proguardFiles proguardFilesFromAosp + file("proguard-rules.pro")
             ndk {
                 debugSymbolLevel 'FULL'

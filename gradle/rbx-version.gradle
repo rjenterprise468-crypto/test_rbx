@@ -4,7 +4,7 @@ final def buildCommit = providers.exec {
 }.standardOutput.asText.orElse("release").get().trim().with { it.isEmpty() ? "release" : it }
 
 final def major = "14"
-final def releaseName = "Beta 27"
+final def releaseName = "Beta 29"
 final def versionDisplayName = "${major}.${releaseName}"
 final def majorVersion = versionDisplayName.split("\\.")[0]
 
@@ -13,7 +13,7 @@ final def quickstepMaxSdk = "36"
 
 ext.rbx = [
     id: 'com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter',
-    versionCode: 14_00_02_27,
+    versionCode: 14_00_02_29,
     versionName: versionDisplayName,
     majorVersion: majorVersion,
     commit: buildCommit,
