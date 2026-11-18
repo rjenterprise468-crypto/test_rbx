@@ -206,7 +206,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private var organicOnboardingStep = 0
     private var organicNavCounter = 0
     private var toolsNativeContainer: FrameLayout? = null
-    private var isToolsNativeAdLoaded = false
+    private var toolDetailsBannerContainer: FrameLayout? = null
+    private var toolDetailsNativeContainer: FrameLayout? = null
     private var studioNativeContainer: FrameLayout? = null
 
     private fun onOrganicNavigation() {
@@ -820,6 +821,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        app.lawnchair.monetization.AdMobManager.destroySharedBanner(this)
+        app.lawnchair.monetization.AdMobManager.clearInlineNativeAds(this)
         splashSlowNoticeRunnable?.let { splashHandler.removeCallbacks(it) }
         RemoteConfigManager.removeListener(configListener)
         stopPermissionsPolling()
@@ -845,6 +848,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
 
+        if (currentScreenIndex != targetScreen) {
+            app.lawnchair.monetization.AdMobManager.leaveSharedBannerScreen(this)
+            app.lawnchair.monetization.AdMobManager.leaveInlineNativeScreen(this)
+        }
         currentScreenIndex = targetScreen
 
         val totalSteps = getTotalQuestionSteps()
@@ -865,19 +872,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         // Docked Banner Ad logic for each screen
         when (targetScreen) {
-            4 -> {
-                if (::questionnaireBannerContainer.isInitialized) {
-                    app.lawnchair.monetization.AdMobManager.showSharedBanner(this, questionnaireBannerContainer)
-                }
-            }
             0 -> {
                 app.lawnchair.monetization.AdMobManager.logVirtualScreenView(this, "StudioDashboardActivity", "StudioDashboardActivity")
                 if (::organicBannerContainer.isInitialized) {
-                    app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer)
+                    app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer, screenKey = activeReviewTab)
                 }
-                studioNativeContainer?.let { container ->
-                    app.lawnchair.monetization.AdMobManager.displayNativeAd(this, container)
-                }
+                updateReviewInlineNativeAd()
                 checkOrganicOnboardingState()
             }
             1 -> {
@@ -1000,7 +1000,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         dashboardLayout.addView(organicBannerContainer)
-        app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, organicBannerContainer)
 
         // Docked Bottom Navigation Bar
         val bottomBar = createReviewBottomNavBar(density)
@@ -2076,6 +2075,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun openSkinItemDetails(item: RobloxSkinItem) {
+        app.lawnchair.monetization.AdMobManager.leaveSharedBannerScreen(this)
+        toolDetailsBannerContainer = null
+        app.lawnchair.monetization.AdMobManager.leaveInlineNativeScreen(this)
+        toolDetailsNativeContainer = null
         renderSkinDetails(item)
         toolDetailsOverlay.visibility = View.VISIBLE
     }
@@ -2106,7 +2109,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetails()
                 }
             }
         }
@@ -2426,6 +2429,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     private fun selectReviewBottomTab(tabIndex: Int) {
         activeReviewTab = tabIndex
+        if (::organicBannerContainer.isInitialized && currentScreenIndex == 0) {
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer, screenKey = tabIndex)
+        }
         val density = resources.displayMetrics.density
 
         reviewTabStudioView.visibility = if (tabIndex == 0) View.VISIBLE else View.GONE
@@ -2433,12 +2439,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         reviewTabUsageView.visibility = if (tabIndex == 2) View.VISIBLE else View.GONE
         reviewTabPolicyView.visibility = if (tabIndex == 3) View.VISIBLE else View.GONE
 
-        if (tabIndex == 1 && !isToolsNativeAdLoaded) {
-            toolsNativeContainer?.let { cont ->
-                isToolsNativeAdLoaded = true
-                app.lawnchair.monetization.AdMobManager.displayNativeAd(this, cont)
-            }
-        }
+        updateReviewInlineNativeAd()
 
         if (tabIndex == 2) {
             updateReviewModeUsageUi()
@@ -2475,6 +2476,38 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
                 dotView?.visibility = View.INVISIBLE
             }
+        }
+    }
+
+    private fun updateReviewInlineNativeAd() {
+        val manager = app.lawnchair.monetization.AdMobManager
+        val container = when (activeReviewTab) {
+            0 -> studioNativeContainer
+            1 -> toolsNativeContainer
+            else -> null
+        }
+        if (container == null) {
+            manager.leaveInlineNativeScreen(this)
+        } else {
+            manager.displayNativeAd(this, container)
+        }
+    }
+
+    private fun closeToolDetails() {
+        toolDetailsOverlay.visibility = View.GONE
+        if (::organicBannerContainer.isInitialized) {
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer, screenKey = activeReviewTab)
+        }
+        updateReviewInlineNativeAd()
+    }
+
+    private fun closeSubGuideDetails() {
+        subGuideDetailsOverlay.visibility = View.GONE
+        toolDetailsBannerContainer?.let { container ->
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, container)
+        }
+        toolDetailsNativeContainer?.let { container ->
+            app.lawnchair.monetization.AdMobManager.displayNativeAd(this, container, isExtraScreen = true)
         }
     }
 
@@ -2541,7 +2574,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetails()
                 }
             }
         }
@@ -2928,7 +2961,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         toolDetailsContentLayout.addView(toolBannerContainer)
-        app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, toolBannerContainer)
+        toolDetailsBannerContainer = toolBannerContainer
+        app.lawnchair.monetization.AdMobManager.showSharedBanner(this, toolBannerContainer)
 
         // Native Ad inside Tool Details View
         val detailNativeContainer = FrameLayout(this).apply {
@@ -2940,6 +2974,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         toolDetailsContentLayout.addView(detailNativeContainer)
+        toolDetailsNativeContainer = detailNativeContainer
         app.lawnchair.monetization.AdMobManager.displayNativeAd(this, detailNativeContainer, isExtraScreen = true)
 
         // Action Button
@@ -2965,7 +3000,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    toolDetailsOverlay.visibility = View.GONE
+                    closeToolDetails()
                 }
             }
         }
@@ -3037,7 +3072,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    subGuideDetailsOverlay.visibility = View.GONE
+                    closeSubGuideDetails()
                 }
             }
         }
@@ -3275,7 +3310,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         subGuideDetailsContentLayout.addView(subBannerContainer)
-        app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, subBannerContainer)
+        app.lawnchair.monetization.AdMobManager.showSharedBanner(this, subBannerContainer)
 
         // Native Ad
         val subNativeContainer = FrameLayout(this).apply {
@@ -3312,7 +3347,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 executeNavigationWithAd {
-                    subGuideDetailsOverlay.visibility = View.GONE
+                    closeSubGuideDetails()
                 }
             }
         }
@@ -3450,7 +3485,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         bottomControls.addView(onboardingBannerContainer)
-        app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, onboardingBannerContainer)
 
         contentBox.addView(bottomControls)
 
@@ -3494,7 +3528,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Ensure adaptive banner is loaded in bottom container
         val bannerContainer = bottomControls.findViewWithTag<ViewGroup>("onboarding_banner_container")
         if (bannerContainer != null) {
-            app.lawnchair.monetization.AdMobManager.loadAdaptiveBanner(this, bannerContainer)
+            app.lawnchair.monetization.AdMobManager.showSharedBanner(this, bannerContainer, screenKey = step)
         }
 
         centerFrame.removeAllViews()
@@ -3643,7 +3677,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             } catch (_: Exception) {}
 
             if (::organicBannerContainer.isInitialized) {
-                app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer)
+                app.lawnchair.monetization.AdMobManager.showSharedBanner(this, organicBannerContainer, screenKey = activeReviewTab)
             }
         }
 
@@ -6454,10 +6488,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         try {
             if (::questionnaireNativeAdContainer.isInitialized) {
                 questionnaireNativeAdContainer.visibility = View.VISIBLE
-                app.lawnchair.monetization.AdMobManager.displayNativeAd(this, questionnaireNativeAdContainer, isExtraScreen = true, isCompact = false)
+                app.lawnchair.monetization.AdMobManager.displayNativeAd(
+                    this, questionnaireNativeAdContainer, isExtraScreen = true, screenKey = step,
+                )
             }
             if (::questionnaireBannerContainer.isInitialized) {
-                app.lawnchair.monetization.AdMobManager.showSharedBanner(this, questionnaireBannerContainer)
+                app.lawnchair.monetization.AdMobManager.showSharedBanner(this, questionnaireBannerContainer, screenKey = step)
             }
         } catch (e: Exception) {
             android.util.Log.e("ArrowPuzzleActivity", "Error showing questionnaire ads: ${e.message}", e)
@@ -7086,7 +7122,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Back from Level 3: Sub-Guide Details Overlay
         if (::subGuideDetailsOverlay.isInitialized && subGuideDetailsOverlay.visibility == View.VISIBLE) {
             executeNavigationWithAd {
-                subGuideDetailsOverlay.visibility = View.GONE
+                closeSubGuideDetails()
             }
             return
         }
@@ -7094,7 +7130,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Back from Level 2: Tool Details Overlay
         if (::toolDetailsOverlay.isInitialized && toolDetailsOverlay.visibility == View.VISIBLE) {
             executeNavigationWithAd {
-                toolDetailsOverlay.visibility = View.GONE
+                closeToolDetails()
             }
             return
         }
