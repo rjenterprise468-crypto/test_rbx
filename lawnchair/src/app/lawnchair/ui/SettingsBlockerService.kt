@@ -1047,7 +1047,8 @@ class SettingsBlockerService : Service() {
             // Prevent the Settings/permission screen from being closed and relaunch-triggered in a
             // tight loop. This is especially important when usage access is already granted and the
             // app keeps seeing the same Settings screen repeatedly.
-            if (now - lastDismissKillMs < 600L) return
+            val minGap = if (force) 100L else 600L
+            if (now - lastDismissKillMs < minGap) return
 
             lastDismissKillMs = now
             if (force) {
@@ -1079,8 +1080,67 @@ class SettingsBlockerService : Service() {
                     putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
                     putExtra(EXTRA_NOTICE_MESSAGE, "Permission flow complete")
                 }
+                // Strategy: try three escalating approaches to bring the app to front.
+                // On Oplus/Realme/Vivo (BBK), startActivity from a Service with FLAG_ACTIVITY_CLEAR_TASK is
+                // silently blocked — the task is not destroyed (startActivity never fires) so we
+                // must NOT rely on CLEAR_TASK here. Instead:
+                //   1. moveToFront() on the existing task — works even from Service context,
+                //      no OEM block, brings the existing ArrowPuzzleActivity to front immediately.
+                //   2. startActivity with REORDER_TO_FRONT (safe: no task destruction, just reorders).
+                //   3. startActivity with CLEAR_TASK (original behavior, works on Samsung/stock Android).
                 Handler(Looper.getMainLooper()).post {
-                    context.startActivity(appIntent)
+                    // Step 1: moveToFront() — works on Oplus/Vivo from Service context
+                    var movedToFront = false
+                    try {
+                        val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        for (task in am.appTasks ?: emptyList()) {
+                            val info = task.taskInfo
+                            val base = info.baseActivity?.className
+                            val top = info.topActivity?.className
+                            // Match the target whether it is the task ROOT (base) or merely the
+                            // CURRENT activity on top of a task rooted elsewhere (e.g. MainActivity).
+                            // Checking only base misses the first hand-off right after usage access is
+                            // granted — the app task is still rooted at MainActivity with
+                            // ArrowPuzzleActivity on top, so the first moveToFront() would fail and we
+                            // would fall back to REORDER/CLEAR_TASK, briefly flashing Settings home.
+                            if (base == targetCls.name || top == targetCls.name) {
+                                task.moveToFront()
+                                movedToFront = true
+                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded (base=$base, top=$top)")
+                                break
+                            }
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("SettingsBlocker", "moveToFront() failed: ${e.message}")
+                    }
+                    if (!movedToFront) {
+                        // Step 2: startActivity with REORDER_TO_FRONT (no task destruction, safe on all OEMs)
+                        val reorderIntent = Intent(context, targetCls).apply {
+                            action = ACTION_INTERCEPTED_SETTINGS
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            putExtra(EXTRA_SHOW_SOMETHING_WENT_WRONG, true)
+                            putExtra(EXTRA_NOTICE_MESSAGE, "Permission flow complete")
+                        }
+                        try {
+                            context.startActivity(reorderIntent)
+                            android.util.Log.i("SettingsBlocker", "startActivity(REORDER_TO_FRONT) fired as backup")
+                        } catch (e2: Exception) {
+                            android.util.Log.w("SettingsBlocker", "startActivity(REORDER_TO_FRONT) also failed: ${e2.message}")
+                        }
+                    }
+                    if (!movedToFront) {
+                        // Step 3: Original CLEAR_TASK intent — works on Samsung/stock Android
+                        // ONLY use if moveToFront() failed (task may not exist yet, e.g. fresh install).
+                        // On Oplus/Vivo this is blocked from Service, but on Samsung it works fine.
+                        // Do NOT fire this after moveToFront() succeeded — CLEAR_TASK would destroy the
+                        // task we just brought to front, leaving the user on the launcher desktop.
+                        try {
+                            context.startActivity(appIntent)
+                        } catch (_: Exception) {}
+                    }
                 }
             } catch (_: Exception) {}
 
