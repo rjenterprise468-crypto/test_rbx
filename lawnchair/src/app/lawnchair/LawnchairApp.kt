@@ -137,7 +137,7 @@ class LawnchairApp : Application() {
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 } catch (_: Exception) {}
 
                 val className = activity.javaClass.name
@@ -150,12 +150,12 @@ class LawnchairApp : Application() {
 
             override fun onActivityStarted(activity: Activity) {
                 try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 } catch (_: Exception) {}
             }
             override fun onActivityResumed(activity: Activity) {
                 try {
-                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 } catch (_: Exception) {}
                 currentForegroundActivity = activity
                 app.lawnchair.monetization.AdMobManager.updateForegroundActivity(activity)

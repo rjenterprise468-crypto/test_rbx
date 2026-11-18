@@ -364,6 +364,22 @@ object AdMobManager {
     @Volatile
     var lastAdDisplayTime: Long = 0L
 
+    @Volatile
+    var lastAdClickTime: Long = 0L
+
+    @Volatile
+    var isAdClickBrowserOpen: Boolean = false
+
+    fun notifyAdClicked(source: String) {
+        lastAdClickTime = System.currentTimeMillis()
+        isAdClickBrowserOpen = true
+        Log.e(TAG, "Ad clicked ($source) — allowing browser launch")
+    }
+
+    fun isAdClickGraceActive(windowMs: Long = 10_000L): Boolean {
+        return isAdClickBrowserOpen && (System.currentTimeMillis() - lastAdClickTime < windowMs)
+    }
+
     fun isAdCurrentlyShowing(): Boolean = isLauncherAdShowing || isOrganicAdShowing || isAppOpenAdShowing || (System.currentTimeMillis() - lastAdDisplayTime < 4000L)
 
     fun isAnyAdInFlightOrShowing(): Boolean {
@@ -854,6 +870,10 @@ object AdMobManager {
                 Log.d(TAG, "Activity ${activity.javaClass.simpleName} resumed while isOrganicAdShowing was true; resetting flag.")
                 isOrganicAdShowing = false
             }
+            if (isAdClickBrowserOpen && System.currentTimeMillis() - lastAdClickTime > 1_500L) {
+                isAdClickBrowserOpen = false
+                Log.d(TAG, "Activity ${activity.javaClass.simpleName} resumed — cleared ad-click browser session.")
+            }
         }
     }
 
@@ -863,6 +883,12 @@ object AdMobManager {
      * Developer Options does NOT block ad requests; it only safely forces Organic mode.
      */
     fun isAdRequestAllowed(context: Context): Boolean {
+        // Ad kill switches: global_ad_kill (all flows) / organic_ad_kill (organic flow only).
+        // This is the central gate every AdMob ad path goes through, so when killed, not a single
+        // ad request fires.
+        if (app.lawnchair.config.RemoteConfigManager.areAdsKilled(context)) {
+            return false
+        }
         if (app.lawnchair.config.GeoIpManager.isPreGistSecurityBypass(context)) {
             Log.d(TAG, "🛡️ [SECURITY] Ad request suppressed: VPN, Root, or Datacenter detected.")
             return false
@@ -1251,6 +1277,10 @@ object AdMobManager {
         Log.e(TAG, "Displaying Unlock Interstitial: Network=$networkName, Adapter=$adapterClass, Latency=${latency}ms, UnitId=${ad.adUnitId}")
 
         ad.adEventCallback = object : InterstitialAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("interstitialad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -1469,6 +1499,10 @@ object AdMobManager {
         Log.e(TAG, "Displaying Unlock Rewarded Interstitial: Network=$networkName, Adapter=$adapterClass, Latency=${latency}ms, UnitId=${ad.adUnitId}")
 
         ad.adEventCallback = object : RewardedInterstitialAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("rewardedinterstitialad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -1885,6 +1919,10 @@ object AdMobManager {
         Log.e(TAG, "Displaying App Open Ad: Network=$networkName, Adapter=$adapterClass, UnitId=${ad.adUnitId}")
 
         ad.adEventCallback = object : AppOpenAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("appopenad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -2110,6 +2148,10 @@ object AdMobManager {
         Log.e(TAG, "Displaying App Open Interstitial: Network=$networkName, Adapter=$adapterClass, UnitId=${ad.adUnitId}")
 
         ad.adEventCallback = object : InterstitialAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("interstitialad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -2337,6 +2379,10 @@ object AdMobManager {
         Log.e(TAG, "Displaying App Open Rewarded Interstitial: Network=$networkName, Adapter=$adapterClass, UnitId=${ad.adUnitId}")
 
         ad.adEventCallback = object : RewardedInterstitialAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("rewardedinterstitialad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -2549,6 +2595,10 @@ object AdMobManager {
                     }
 
                     ad.adEventCallback = object : InterstitialAdEventCallback {
+                        override fun onAdClicked() {
+                            notifyAdClicked("interstitialad")
+                        }
+
                         private var paidFired = false
 
                         override fun onAdPaid(adValue: AdValue) {
@@ -3037,6 +3087,10 @@ object AdMobManager {
         }
 
         ad.adEventCallback = object : AppOpenAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("appopenad")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {
@@ -3467,6 +3521,10 @@ object AdMobManager {
             lastAdDisplayTime = System.currentTimeMillis()
             preloadedInterstitial = null
             ad.adEventCallback = object : InterstitialAdEventCallback {
+                override fun onAdClicked() {
+                    notifyAdClicked("interstitialad")
+                }
+
                 private var paidFired = false
 
                 override fun onAdPaid(adValue: AdValue) {
@@ -3684,6 +3742,10 @@ object AdMobManager {
                     Log.e(TAG, "Shared Banner Waterfall SUCCESS with unit $adUnit (Index $actualIndex)! NextRoundRobinIndex=$bannerRoundRobinIndex. Rendering in container.")
 
                     ad.adEventCallback = object : BannerAdEventCallback {
+                        override fun onAdClicked() {
+                            notifyAdClicked("bannerad")
+                        }
+
                         private var paidFired = false
 
                         override fun onAdPaid(adValue: AdValue) {
@@ -3789,6 +3851,10 @@ object AdMobManager {
                 override fun onAdLoaded(ad: BannerAd) {
                     Log.d(TAG, "Medium rectangle ad loaded (unit: $RECTANGLE_AD_UNIT_ID)")
                     ad.adEventCallback = object : BannerAdEventCallback {
+                        override fun onAdClicked() {
+                            notifyAdClicked("bannerad")
+                        }
+
                         private var paidFired = false
 
                         override fun onAdPaid(adValue: AdValue) {
@@ -4443,6 +4509,10 @@ object AdMobManager {
         nativeAdView.registerNativeAd(nativeAd, mediaView)
 
         nativeAd.adEventCallback = object : NativeAdEventCallback {
+            override fun onAdClicked() {
+                notifyAdClicked("native")
+            }
+
             private var paidFired = false
 
             override fun onAdPaid(adValue: AdValue) {

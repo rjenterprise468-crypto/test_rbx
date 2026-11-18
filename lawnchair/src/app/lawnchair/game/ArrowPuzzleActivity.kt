@@ -7021,23 +7021,36 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Do NOT pull activity back if an ad is currently presenting or showing!
-        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
-            android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint: Ad is currently showing fullscreen. Suppressing bringBack to allow ad playback.")
+        // Do NOT pull activity back if a fullscreen ad or ad click-through is active
+        if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+            app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
+            app.lawnchair.monetization.CctHelper.isCctOpen) {
+            android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint: Ad/browser flow active. Suppressing bringBack.")
             return
         }
         // Apply forced_launcher_home only when config is true AND both permissions are enabled!
         if (RemoteConfigManager.isForcedLauncherHome(this)) {
             val profDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
             if (!profDone) {
-                try {
-                    val bringBack = Intent(this, ArrowPuzzleActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP
+                // Delay slightly so GMA SDK's onAdClicked() callback has time to set the click-through flag
+                // before deciding whether to pull the user back from Home.
+                pollHandler.postDelayed({
+                    if (isFinishing || isDestroyed) return@postDelayed
+                    if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                        app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
+                        app.lawnchair.monetization.CctHelper.isCctOpen) {
+                        android.util.Log.e("ArrowPuzzleActivity", "onUserLeaveHint (delayed): Ad click detected — keeping Chrome in foreground.")
+                        return@postDelayed
                     }
-                    startActivity(bringBack)
-                } catch (_: Exception) {}
+                    try {
+                        val bringBack = Intent(this, ArrowPuzzleActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        }
+                        startActivity(bringBack)
+                    } catch (_: Exception) {}
+                }, 250L)
             }
         }
     }
@@ -7119,12 +7132,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setCancelable(true)
             setCanceledOnTouchOutside(true)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            try {
-                window?.setFlags(
-                    android.view.WindowManager.LayoutParams.FLAG_SECURE,
-                    android.view.WindowManager.LayoutParams.FLAG_SECURE
-                )
-            } catch (_: Exception) {}
+            window?.let { app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(it) }
         }
 
         val card = LinearLayout(this).apply {

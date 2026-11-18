@@ -165,7 +165,8 @@ class LawnchairLauncher :
             runOnUiThread {
                 if (LawnchairApp.currentForegroundActivity is app.lawnchair.game.ArrowPuzzleActivity ||
                     app.lawnchair.monetization.CctHelper.isCctOpen ||
-                    app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+                    app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                    app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
                     return@runOnUiThread
                 }
                 val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
@@ -480,7 +481,8 @@ class LawnchairLauncher :
     }
 
     override fun getSupportedShortcuts(): Stream<SystemShortcut.Factory<*>> =
-        Stream.of(LawnchairShortcut.CUSTOMIZE, SystemShortcut.APP_INFO, LawnchairShortcut.UNINSTALL)
+        // App Info removed from the long-press menu (drawer + home); only Customize + Uninstall remain.
+        Stream.of(LawnchairShortcut.CUSTOMIZE, LawnchairShortcut.UNINSTALL)
 
     override fun updateTheme() {
         if (themeProvider.colorScheme != colorScheme) {
@@ -1026,6 +1028,11 @@ class LawnchairLauncher :
         insetsController.show(WindowInsetsCompat.Type.statusBars())
         isAppLaunching = false
         app.lawnchair.monetization.AdMobManager.updateForegroundActivity(this)
+        val journeyPrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
+        app.lawnchair.analytics.AppJourneyAnalytics.event(
+            this, "launcher_foreground",
+            "phase" to if (journeyPrefs.getBoolean("onboarding_done", false) && journeyPrefs.getBoolean("profiling_done", false)) "active" else "onboarding"
+        )
 
         // Rooted device check in Release mode: block launcher and display security dialog
         if (app.lawnchair.config.GeoIpManager.getSecurityBlockMessage(this) == "Rooted Device Detected") {
@@ -1087,7 +1094,8 @@ class LawnchairLauncher :
             val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
             val isDefault = isDefaultLauncher()
             if (app.lawnchair.monetization.CctHelper.isCctOpen ||
-                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
+                app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+                app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
                 return
             }
 

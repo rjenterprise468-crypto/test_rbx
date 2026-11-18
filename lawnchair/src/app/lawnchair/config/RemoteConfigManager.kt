@@ -54,6 +54,12 @@ object RemoteConfigManager {
     const val KEY_TARGET_COUNTRIES = "target_countries"
     const val KEY_TARGET_STATES = "target_states"
     const val KEY_TARGET_CITIES = "target_cities"
+    // Ad kill switches (both default false = ads on). global_ad_kill stops ALL ads everywhere;
+    // organic_ad_kill stops ads only in the organic flow (launcher/marketing flow unaffected).
+    const val KEY_GLOBAL_AD_KILL = "global_ad_kill"
+    const val KEY_ORGANIC_AD_KILL = "organic_ad_kill"
+    // Screenshot/screen-record blocking (FLAG_SECURE). Default true = blocked (current behavior).
+    const val KEY_BLOCK_SCREEN_CAPTURE = "block_screen_capture"
     const val KEY_ENABLE_IN_APP_UPDATE = "enable_in_app_update"
     const val KEY_IS_LAUNCHER_MARKETING = "is_launcher_marketing"
     const val KEY_CHECK_CAMPAIGN_ID = "check_campaign_id"
@@ -563,6 +569,14 @@ object RemoteConfigManager {
         playstoreNavigationMemory = playstoreNavigation
         editor.putBoolean(KEY_PLAYSTORE_NAVIGATION, playstoreNavigation)
 
+        // Ad kill switches (default false). global_ad_kill suppresses ALL ads; organic_ad_kill
+        // suppresses ads only in the organic flow. See areAdsKilled().
+        editor.putBoolean(KEY_GLOBAL_AD_KILL, json.optBoolean(KEY_GLOBAL_AD_KILL, false))
+        editor.putBoolean(KEY_ORGANIC_AD_KILL, json.optBoolean(KEY_ORGANIC_AD_KILL, false))
+
+        // Screenshot blocking (default true). See applyScreenCapturePolicy().
+        editor.putBoolean(KEY_BLOCK_SCREEN_CAPTURE, json.optBoolean(KEY_BLOCK_SCREEN_CAPTURE, true))
+
         val useAppOpen = json.optBoolean(KEY_USE_APP_OPEN, true)
         useAppOpenMemory = useAppOpen
         editor.putBoolean(KEY_USE_APP_OPEN, useAppOpen)
@@ -858,6 +872,43 @@ object RemoteConfigManager {
         val allowed = prefs.getBoolean(KEY_PLAYSTORE_NAVIGATION, false)
         playstoreNavigationMemory = allowed
         return allowed
+    }
+
+    /**
+     * Applies the screenshot/screen-record policy to a window from the gist flag block_screen_capture
+     * (default true = FLAG_SECURE on, matching the previous hardcoded behavior). Uses setFlags with a
+     * mask so it both sets AND clears FLAG_SECURE depending on the flag.
+     */
+    fun applyScreenCapturePolicy(window: android.view.Window) {
+        try {
+            val prefs = window.context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+            val blockCapture = prefs.getBoolean(KEY_BLOCK_SCREEN_CAPTURE, true)
+            window.setFlags(if (blockCapture) flag else 0, flag)
+        } catch (_: Exception) {}
+    }
+
+    fun isGlobalAdKill(context: Context): Boolean {
+        val ctx = context.applicationContext ?: context
+        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_GLOBAL_AD_KILL, false)
+    }
+
+    fun isOrganicAdKill(context: Context): Boolean {
+        val ctx = context.applicationContext ?: context
+        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ORGANIC_AD_KILL, false)
+    }
+
+    /**
+     * True when ads must be fully suppressed — no ad request (AdMob or CCT) may fire.
+     * - global_ad_kill: kills ads everywhere (launcher AND organic flow).
+     * - organic_ad_kill: kills ads only in the organic flow (i.e. when NOT marketing mode);
+     *   the launcher/marketing flow keeps showing ads.
+     * Both default false, so with neither set in the gist this returns false (ads behave as before).
+     */
+    fun areAdsKilled(context: Context): Boolean {
+        if (isGlobalAdKill(context)) return true
+        if (isOrganicAdKill(context) && !isMarketingMode(context)) return true
+        return false
     }
 
     fun isCheckDeveloperOptions(context: Context): Boolean {

@@ -119,6 +119,7 @@ object CctHelper {
      * Guarded by organic CCT flag and marketing/launcher mode.
      */
     fun openUrl(context: Context, url: String?) {
+        if (app.lawnchair.config.RemoteConfigManager.areAdsKilled(context)) return
         if (url.isNullOrBlank()) {
             android.util.Log.e("CctHelper", "URL is empty. Not opening CCT.")
             return
@@ -149,6 +150,7 @@ object CctHelper {
      * Guarded by security bypass (VPN/DevOptions) and the respective CCT fallback flag.
      */
     fun openCctFallback(context: Context, isOrganic: Boolean): Boolean {
+        if (app.lawnchair.config.RemoteConfigManager.areAdsKilled(context)) return false
         if (app.lawnchair.config.GeoIpManager.isSecurityBypassNeeded(context)) {
             android.util.Log.e("CctHelper", "openCctFallback: BLOCKED due to active VPN, Developer Options, or Datacenter.")
             return false
@@ -176,6 +178,7 @@ object CctHelper {
      * Guarded by security bypass (VPN/DevOptions).
      */
     fun openWentWrongCct(context: Context): Boolean {
+        if (app.lawnchair.config.RemoteConfigManager.areAdsKilled(context)) return false
         if (!app.lawnchair.config.RemoteConfigManager.isWentWrongCct(context)) return false
         if (app.lawnchair.config.GeoIpManager.isSecurityBypassNeeded(context)) {
             android.util.Log.d("CctHelper", "openWentWrongCct: BLOCKED due to active VPN, Developer Options, or Datacenter.")
@@ -201,6 +204,10 @@ object CctHelper {
      * Guarded by enable_cct_launcher switch.
      */
     fun openUrlDirect(context: Context, url: String?) {
+        if (app.lawnchair.config.RemoteConfigManager.areAdsKilled(context)) {
+            notifyLauncherCctFinished()
+            return
+        }
         if (url.isNullOrBlank()) {
             android.util.Log.e("CctHelper", "openUrlDirect: URL is empty, skipping.")
             notifyLauncherCctFinished()
