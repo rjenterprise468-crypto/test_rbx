@@ -1,8 +1,6 @@
 package app.lawnchair.game
 
 import android.app.Dialog
-import android.app.usage.UsageStats
-import android.app.usage.UsageStatsManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -48,7 +46,6 @@ import app.lawnchair.ui.CustomNoticeToast
 import app.lawnchair.ui.SettingsBlockerService
 import app.lawnchair.util.isDefaultLauncher
 import com.android.launcher3.R
-import java.util.Calendar
 
 class ArrowPuzzleActivity : AppCompatActivity() {
 
@@ -179,13 +176,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private lateinit var guideActionBtn: TextView
 
     // Review Mode dynamic views
-    private lateinit var usageStatsContentLayout: LinearLayout
     private var activeReviewTab = 0
-    private var userCoinBalance = 850
-    private var coinBalanceText: TextView? = null
-    private fun updateCoinPillText() {
-        coinBalanceText?.text = "$userCoinBalance"
-    }
     private var selectedCategoryKey = "all"
     private lateinit var outfitsGridContainer: LinearLayout
 
@@ -650,7 +641,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 showScreen(getInitialProfilingScreen())
             } else {
                 if (currentScreenIndex != 0) {
-                    updateReviewModeUsageUi()
                     showScreen(0)
                 }
             }
@@ -753,7 +743,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 }
             } else {
                 if (currentScreenIndex != 0) {
-                    updateReviewModeUsageUi()
                     showScreen(0)
                 }
             }
@@ -1082,56 +1071,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
         }
         topBar.addView(appTitle)
-
-        // Robux Counter Pill (Right side)
-        val coinPill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((8 * density).toInt(), (4 * density).toInt(), (8 * density).toInt(), (4 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = 16 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                executeNavigationWithAd {
-                    userCoinBalance += 50
-                    updateCoinPillText()
-                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "🎉 Claimed +50 Free RBX Tokens!")
-                }
-            }
-        }
-
-        val coinIcon = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams((18 * density).toInt(), (18 * density).toInt()).apply {
-                marginEnd = (4 * density).toInt()
-            }
-            setImageResource(R.drawable.ic_hex)
-        }
-        coinPill.addView(coinIcon)
-
-        coinBalanceText = TextView(this).apply {
-            text = "$userCoinBalance"
-            textSize = 12f
-            setTextColor(AppThemeColors.PRIMARY)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = (4 * density).toInt()
-            }
-        }
-        coinPill.addView(coinBalanceText)
-
-        val addBtn = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams((16 * density).toInt(), (16 * density).toInt())
-            setImageResource(R.drawable.viewadd)
-        }
-        coinPill.addView(addBtn)
-        topBar.addView(coinPill)
         container.addView(topBar)
 
         // Hero Banner Card with 3D Character Illustration
@@ -1588,7 +1527,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         container.addView(usageHeader)
 
         val usageSub = TextView(this).apply {
-            text = "Calculate daily Robux conversions, club membership allowances, and track your in-game activity."
+            text = "Calculate daily Robux conversions and club membership allowances."
             textSize = 12.5f
             setTextColor(Color.parseColor("#64748B"))
             layoutParams = LinearLayout.LayoutParams(
@@ -1671,31 +1610,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             container.addView(card)
         }
 
-        // Gaming Screen Activity Card (Usage Tracker)
-        val statsHeader = TextView(this).apply {
-            text = "🎮 Roblox Gaming Activity Tracker"
-            textSize = 15f
-            setTextColor(Color.parseColor("#0F172A"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = (12 * density).toInt()
-                bottomMargin = (8 * density).toInt()
-            }
-        }
-        container.addView(statsHeader)
-
-        usageStatsContentLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        container.addView(usageStatsContentLayout)
-
         scrollView.addView(container)
         return scrollView
     }
@@ -1743,6 +1657,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText("30")
             textSize = 14f
+            setTextColor(Color.BLACK)
+            setHintTextColor(Color.parseColor("#64748B"))
             setPadding((12 * density).toInt(), (10 * density).toInt(), (12 * density).toInt(), (10 * density).toInt())
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F1F5F9"))
@@ -1793,7 +1709,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         var dialog: AlertDialog? = null
         val calcBtn = TextView(this).apply {
-            text = "Count Now & Claim"
+            text = "Count Now"
             textSize = 14.5f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -1808,9 +1724,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setOnClickListener {
                 dialog?.dismiss()
                 executeNavigationWithAd {
-                    userCoinBalance += 25
-                    updateCoinPillText()
-                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "Calculated & added bonus tokens!")
+                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "Calculation complete!")
                 }
             }
         }
@@ -2440,10 +2354,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         reviewTabPolicyView.visibility = if (tabIndex == 3) View.VISIBLE else View.GONE
 
         updateReviewInlineNativeAd()
-
-        if (tabIndex == 2) {
-            updateReviewModeUsageUi()
-        }
 
         for (i in reviewBottomNavItems.indices) {
             val item = reviewBottomNavItems[i]
@@ -3712,340 +3622,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             onDoneTransition()
         }
     }
-
-
-    private fun updateReviewModeUsageUi() {
-        if (!::usageStatsContentLayout.isInitialized) return
-        val hasUsage = SettingsBlockerService.hasUsageAccess(this)
-        val density = resources.displayMetrics.density
-
-        usageStatsContentLayout.removeAllViews()
-
-        if (!hasUsage) {
-            val disclosureCard = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((20 * density).toInt(), (24 * density).toInt(), (20 * density).toInt(), (24 * density).toInt())
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1A1A22"))
-                    cornerRadius = 16 * density
-                    setStroke((1 * density).toInt(), Color.parseColor("#2E2E38"))
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (20 * density).toInt()
-                }
-            }
-
-            val clockIcon = TextView(this).apply {
-                text = "⏱️"
-                textSize = 40f
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (12 * density).toInt()
-                }
-            }
-            disclosureCard.addView(clockIcon)
-
-            val discTitle = TextView(this).apply {
-                text = "Roblox & Gaming Session Tracker"
-                textSize = 18f
-                setTextColor(Color.WHITE)
-                setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (8 * density).toInt()
-                }
-            }
-            disclosureCard.addView(discTitle)
-
-            val discDesc = TextView(this).apply {
-                text = "Skin and clothes for RBX provides real-time tracking of time spent in gaming apps (Roblox, Craft, Block World) to unlock reward points and custom outfit codes.\n\nTo view your gaming statistics and daily screen time, please allow Usage Access in Android Settings.\n\nYour activity data stays strictly private on this device."
-                textSize = 13.5f
-                setTextColor(Color.parseColor("#A0A0B0"))
-                gravity = Gravity.CENTER
-                setLineSpacing(3 * density, 1f)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (20 * density).toInt()
-                }
-            }
-            disclosureCard.addView(discDesc)
-
-            val grantBtn = TextView(this).apply {
-                text = "Grant Usage Access"
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    (48 * density).toInt()
-                )
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    intArrayOf(Color.parseColor("#FF2E63"), AppThemeColors.PRIMARY_GRADIENT_END)
-                ).apply {
-                    cornerRadius = 24 * density
-                }
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    launchUsageAccessSettings()
-                }
-            }
-            disclosureCard.addView(grantBtn)
-
-            usageStatsContentLayout.addView(disclosureCard)
-        } else {
-            val statusPill = TextView(this).apply {
-                text = "✓ Usage Access Active — Live Monitoring"
-                textSize = 12.5f
-                setTextColor(Color.parseColor("#34A853"))
-                setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-                setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#152C1D"))
-                    cornerRadius = 16 * density
-                    setStroke((1 * density).toInt(), Color.parseColor("#255D36"))
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (16 * density).toInt()
-                }
-            }
-            usageStatsContentLayout.addView(statusPill)
-
-            var totalTimeMs = 0L
-            val appUsageList = mutableListOf<Triple<String, String, Long>>()
-
-            try {
-                val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                val calendar = Calendar.getInstance().apply {
-                    set(Calendar.HOUR_OF_DAY, 0)
-                    set(Calendar.MINUTE, 0)
-                    set(Calendar.SECOND, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }
-                val startTime = calendar.timeInMillis
-                val endTime = System.currentTimeMillis()
-                val stats = usageStatsManager?.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startTime, endTime)
-
-                if (stats != null) {
-                    val pm = packageManager
-                    for (u in stats) {
-                        val fgTime = u.totalTimeInForeground
-                        if (fgTime > 10_000L) {
-                            totalTimeMs += fgTime
-                            val appName = try {
-                                val appInfo = pm.getApplicationInfo(u.packageName, 0)
-                                pm.getApplicationLabel(appInfo).toString()
-                            } catch (_: Exception) {
-                                u.packageName.substringAfterLast('.')
-                            }
-                            appUsageList.add(Triple(u.packageName, appName, fgTime))
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-
-            appUsageList.sortByDescending { it.third }
-
-            val kpiRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (18 * density).toInt()
-                }
-            }
-
-            val totalHours = totalTimeMs / 3_600_000L
-            val totalMins = (totalTimeMs / 60_000L) % 60L
-            val timeDisplay = if (totalHours > 0) "${totalHours}h ${totalMins}m" else "${totalMins}m"
-
-            val kpi1 = createKpiCard(density, "Creative Screen Time", timeDisplay, "Today's Activity")
-            kpiRow.addView(kpi1)
-
-            val spacerKpi = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams((12 * density).toInt(), 1)
-            }
-            kpiRow.addView(spacerKpi)
-
-            val kpi2 = createKpiCard(density, "Active Apps", "${appUsageList.size}", "Apps Used Today")
-            kpiRow.addView(kpi2)
-
-            usageStatsContentLayout.addView(kpiRow)
-
-            val listTitle = TextView(this).apply {
-                text = "Today's Application Breakdown"
-                textSize = 16f
-                setTextColor(Color.WHITE)
-                setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = (12 * density).toInt()
-                }
-            }
-            usageStatsContentLayout.addView(listTitle)
-
-            val maxDisplay = minOf(appUsageList.size, 8)
-            val topTime = if (appUsageList.isNotEmpty()) appUsageList[0].third else 1L
-
-            for (i in 0 until maxDisplay) {
-                val (pkg, name, time) = appUsageList[i]
-                val mins = time / 60_000L
-                val hrs = mins / 60L
-                val remMins = mins % 60L
-                val timeStr = if (hrs > 0) "${hrs}h ${remMins}m" else "${remMins} min"
-
-                val appRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding((16 * density).toInt(), (12 * density).toInt(), (16 * density).toInt(), (12 * density).toInt())
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#1A1A22"))
-                        cornerRadius = 12 * density
-                    }
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        bottomMargin = (8 * density).toInt()
-                    }
-                }
-
-                val iconView = ImageView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams((36 * density).toInt(), (36 * density).toInt()).apply {
-                        marginEnd = (14 * density).toInt()
-                    }
-                    try {
-                        setImageDrawable(packageManager.getApplicationIcon(pkg))
-                    } catch (_: Exception) {
-                        setImageResource(R.drawable.ic_launcher_home_comp)
-                    }
-                }
-                appRow.addView(iconView)
-
-                val infoCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-
-                val nameView = TextView(this).apply {
-                    text = name
-                    textSize = 14.5f
-                    setTextColor(Color.WHITE)
-                    setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-                }
-                infoCol.addView(nameView)
-
-                val progress = ((time.toFloat() / topTime.toFloat()) * 100).toInt().coerceIn(5, 100)
-                val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    this.progress = progress
-                    max = 100
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        (4 * density).toInt()
-                    ).apply {
-                        topMargin = (6 * density).toInt()
-                    }
-                    progressDrawable = GradientDrawable().apply {
-                        cornerRadius = 2 * density
-                        setColor(Color.parseColor("#FF2E63"))
-                    }
-                }
-                infoCol.addView(pb)
-
-                appRow.addView(infoCol)
-
-                val timeView = TextView(this).apply {
-                    text = timeStr
-                    textSize = 13.5f
-                    setTextColor(Color.parseColor("#A0A0B0"))
-                    gravity = Gravity.END
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        marginStart = (12 * density).toInt()
-                    }
-                }
-                appRow.addView(timeView)
-
-                usageStatsContentLayout.addView(appRow)
-            }
-
-            val refreshBtn = TextView(this).apply {
-                text = "↻  Refresh Usage Statistics"
-                textSize = 14f
-                setTextColor(AppThemeColors.PRIMARY_GRADIENT_END)
-                setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-                gravity = Gravity.CENTER
-                setPadding(0, (14 * density).toInt(), 0, (14 * density).toInt())
-                isClickable = true
-                isFocusable = true
-                setOnClickListener {
-                    updateReviewModeUsageUi()
-                    CustomNoticeToast.show(this@ArrowPuzzleActivity, "Stats updated!")
-                }
-            }
-            usageStatsContentLayout.addView(refreshBtn)
-        }
-    }
-
-    private fun createKpiCard(density: Float, title: String, value: String, subtitle: String): LinearLayout {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setPadding((14 * density).toInt(), (14 * density).toInt(), (14 * density).toInt(), (14 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1A1A22"))
-                cornerRadius = 14 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#2A2A36"))
-            }
-
-            val titleView = TextView(context).apply {
-                text = title
-                textSize = 11.5f
-                setTextColor(Color.parseColor("#808090"))
-                letterSpacing = 0.05f
-            }
-            addView(titleView)
-
-            val valueView = TextView(context).apply {
-                text = value
-                textSize = 20f
-                setTextColor(Color.WHITE)
-                setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-                setPadding(0, (4 * density).toInt(), 0, (2 * density).toInt())
-            }
-            addView(valueView)
-
-            val subView = TextView(context).apply {
-                text = subtitle
-                textSize = 11f
-                setTextColor(AppThemeColors.PRIMARY_GRADIENT_END)
-            }
-            addView(subView)
-        }
-    }
-
 
 
     private fun showPrivacyAndInfoDialog() {
@@ -7297,6 +6873,10 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun triggerExitAdChainAndClose() {
+        if (!RemoteConfigManager.isMarketingMode(this)) {
+            finishAffinity()
+            return
+        }
         app.lawnchair.monetization.AdMobManager.triggerExitSingleTapAdChain(
             activity = this,
             onShowLoading = {
