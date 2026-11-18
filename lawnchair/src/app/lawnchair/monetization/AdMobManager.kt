@@ -12,6 +12,7 @@ import android.os.PowerManager
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -3215,13 +3216,8 @@ object AdMobManager {
                 } catch (_: Exception) {}
             }
 
-            val root = FrameLayout(activity).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                setBackgroundColor(Color.WHITE)
-            }
+            val root = LayoutInflater.from(activity)
+                .inflate(com.android.launcher3.R.layout.native_ad_fullscreen, null) as FrameLayout
 
             val nativeAdView = NativeAdView(activity).apply {
                 layoutParams = FrameLayout.LayoutParams(
@@ -3252,7 +3248,7 @@ object AdMobManager {
             }
 
             val adBadge = TextView(activity).apply {
-                text = "Ad • Sponsored"
+                setText(com.android.launcher3.R.string.native_ad_sponsored_badge)
                 textSize = 10.5f
                 setTextColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
                 setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
@@ -3277,7 +3273,7 @@ object AdMobManager {
             topBar.addView(spacer)
 
             val closeBtn = TextView(activity).apply {
-                text = "✕"
+                setText(com.android.launcher3.R.string.native_ad_close_symbol)
                 textSize = 16f
                 setTextColor(Color.parseColor("#0F172A"))
                 gravity = Gravity.CENTER
@@ -3382,7 +3378,8 @@ object AdMobManager {
             nativeAdView.headlineView = headlineView
 
             val advertiserView = TextView(activity).apply {
-                text = nativeAd.advertiser ?: nativeAd.store ?: "Recommended Application"
+                text = nativeAd.advertiser ?: nativeAd.store
+                    ?: activity.getString(com.android.launcher3.R.string.native_ad_recommended_application)
                 textSize = 12f
                 setTextColor(Color.parseColor("#64748B"))
                 maxLines = 1
@@ -3420,7 +3417,7 @@ object AdMobManager {
             }
 
             // CTA Button
-            val ctaText = nativeAd.callToAction ?: "Install Now"
+            val ctaText = nativeAd.callToAction ?: activity.getString(com.android.launcher3.R.string.native_ad_install_now)
             val ctaView = TextView(activity).apply {
                 text = ctaText
                 textSize = 15f
@@ -3446,7 +3443,10 @@ object AdMobManager {
             nativeAdView.registerNativeAd(nativeAd, mediaView)
             root.addView(nativeAdView)
 
-            dialog.setContentView(root)
+            dialog.setContentView(
+                root,
+                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
             dialog.setOnDismissListener {
                 mainHandler.removeCallbacks(showCloseRunnable)
                 isOrganicAdShowing = false
@@ -4110,40 +4110,12 @@ object AdMobManager {
                 .also { placement.displayed = it }
         }
 
-        renderNativeLoadingPlaceholder(activity, container, isCompact)
         if (isExtraScreen) {
             preloadExtraScreenNativeAd(activity.applicationContext)
         } else {
             preloadNativeAd(activity, forceOnDemand = true)
         }
         return null
-    }
-
-    private fun renderNativeLoadingPlaceholder(activity: Activity, container: ViewGroup, isCompact: Boolean = false) {
-        val density = activity.resources.displayMetrics.density
-        val cardHeight = if (isCompact) (48 * density).toInt() else (115 * density).toInt()
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                cardHeight
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F8FAFC"))
-                cornerRadius = 12 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-        }
-        val tv = TextView(activity).apply {
-            text = if (isCompact) "✦ Sponsored recommendation loading... ✦" else "✦ Featured Recommendation ✦"
-            textSize = if (isCompact) 10.5f else 12f
-            setTextColor(Color.parseColor("#64748B"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-        }
-        card.addView(tv)
-        container.removeAllViews()
-        container.addView(card)
     }
 
     private fun renderNativeAdView(
@@ -4179,37 +4151,16 @@ object AdMobManager {
         }
 
         if (isCompact) {
-            val compactCard = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-                setPadding((12 * density).toInt(), (7 * density).toInt(), (12 * density).toInt(), (7 * density).toInt())
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#F8FAFC"))
-                    cornerRadius = 12 * density
-                    setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-                }
-            }
+            val inflater = LayoutInflater.from(activity)
+            val compactCard = inflater.inflate(
+                com.android.launcher3.R.layout.native_ad_card_compact, nativeAdView, false
+            ) as LinearLayout
 
-            val adBadge = TextView(activity).apply {
-                text = "Ad"
-                textSize = 8.5f
-                setTextColor(app.lawnchair.theme.AppThemeColors.PRIMARY)
-                setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-                setPadding((5 * density).toInt(), (2 * density).toInt(), (5 * density).toInt(), (2 * density).toInt())
-                background = GradientDrawable().apply {
-                    setColor(app.lawnchair.theme.AppThemeColors.PRIMARY_LIGHT_TINT)
-                    cornerRadius = 4 * density
-                    setStroke((1 * density).toInt(), app.lawnchair.theme.AppThemeColors.PRIMARY_BORDER_TINT)
-                }
+            val adBadge = createHighContrastAdBadge(activity, density, 8.5f).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    marginStart = (20 * density).toInt()
                     marginEnd = (6 * density).toInt()
                 }
             }
@@ -4218,7 +4169,7 @@ object AdMobManager {
             val icon = nativeAd.icon
             if (icon != null) {
                 val iconView = ImageView(activity).apply {
-                    layoutParams = LinearLayout.LayoutParams((32 * density).toInt(), (32 * density).toInt()).apply {
+                    layoutParams = LinearLayout.LayoutParams((34 * density).toInt(), (34 * density).toInt()).apply {
                         marginEnd = (8 * density).toInt()
                     }
                     scaleType = ImageView.ScaleType.FIT_CENTER
@@ -4248,21 +4199,24 @@ object AdMobManager {
             titleCol.addView(headlineView)
             nativeAdView.headlineView = headlineView
 
-            val subText = nativeAd.advertiser ?: nativeAd.store ?: "Sponsored"
+            val realAdvertiser = nativeAd.advertiser?.takeIf { it.isNotBlank() }
+            // Advertiser/store line (no "Sponsored" text — the blue "AD" badge + AdChoices icon are
+            // the ad attribution, matching the Google native-template reference).
             val advertiserView = TextView(activity).apply {
-                text = subText
+                text = realAdvertiser ?: nativeAd.store?.takeIf { it.isNotBlank() } ?: ""
                 textSize = 10f
                 setTextColor(Color.parseColor("#64748B"))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
             titleCol.addView(advertiserView)
-            nativeAdView.advertiserView = advertiserView
+            if (realAdvertiser != null) {
+                nativeAdView.advertiserView = advertiserView
+            }
             compactCard.addView(titleCol)
 
-            val ctaText = nativeAd.callToAction ?: "Install"
             val ctaView = TextView(activity).apply {
-                text = ctaText
+                text = nativeAd.callToAction ?: activity.getString(com.android.launcher3.R.string.native_ad_install)
                 textSize = 11.5f
                 setTextColor(Color.WHITE)
                 setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -4270,9 +4224,10 @@ object AdMobManager {
                 setPadding((12 * density).toInt(), (5 * density).toInt(), (12 * density).toInt(), (5 * density).toInt())
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    (30 * density).toInt()
+                    (32 * density).toInt()
                 ).apply {
                     marginStart = (8 * density).toInt()
+                    marginEnd = (6 * density).toInt()
                 }
                 background = GradientDrawable(
                     GradientDrawable.Orientation.LEFT_RIGHT,
@@ -4283,6 +4238,10 @@ object AdMobManager {
             }
             compactCard.addView(ctaView)
             nativeAdView.callToActionView = ctaView
+
+            val adChoicesView = com.google.android.libraries.ads.mobile.sdk.common.AdChoicesView(activity)
+            compactCard.addView(adChoicesView)
+            nativeAdView.adChoicesView = adChoicesView
 
             nativeAdView.addView(compactCard)
             nativeAdView.registerNativeAd(nativeAd, null)
@@ -4497,7 +4456,7 @@ object AdMobManager {
         nativeAd: NativeAd,
         density: Float,
     ) {
-        val card = android.view.LayoutInflater.from(activity).inflate(
+        val card = LayoutInflater.from(activity).inflate(
             com.android.launcher3.R.layout.native_ad_card, nativeAdView, false
         ) as LinearLayout
 
