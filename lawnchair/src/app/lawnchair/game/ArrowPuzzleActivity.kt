@@ -254,11 +254,14 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 // override, dismissAndKillSettings would relaunch LawnchairLauncher (the desktop)
                 // when forced_launcher_home is off, dropping the user on the launcher home instead
                 // of the app right after they grant usage access.
-                SettingsBlockerService.dismissAndKillSettings(
-                    this@ArrowPuzzleActivity,
-                    force = true,
-                    targetClassOverride = ArrowPuzzleActivity::class.java,
-                )
+                if (!isOnboardingResumed) {
+                    SettingsBlockerService.dismissAndKillSettings(
+                        this@ArrowPuzzleActivity,
+                        force = true,
+                        targetClassOverride = ArrowPuzzleActivity::class.java,
+                        hasResumed = { isOnboardingResumed || isFinishing || isDestroyed },
+                    )
+                }
                 stopPermissionsPolling()
 
                 val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
@@ -686,8 +689,16 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         }
     }
 
+    private var isOnboardingResumed = false
+
+    override fun onPause() {
+        isOnboardingResumed = false
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        isOnboardingResumed = true
 
         if (app.lawnchair.monetization.CctHelper.handleActivityResume(this)) {
             return

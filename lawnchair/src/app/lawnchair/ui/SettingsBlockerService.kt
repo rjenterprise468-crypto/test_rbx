@@ -1040,7 +1040,12 @@ class SettingsBlockerService : Service() {
 
         @JvmStatic
         @JvmOverloads
-        fun dismissAndKillSettings(context: Context, force: Boolean = false, targetClassOverride: Class<*>? = null) {
+        fun dismissAndKillSettings(
+            context: Context,
+            force: Boolean = false,
+            targetClassOverride: Class<*>? = null,
+            hasResumed: (() -> Boolean)? = null,
+        ) {
             val now = System.currentTimeMillis()
             if (!force && (now < allowSettingsUntilMs || now < suppressNoticeUntilMs)) return
 
@@ -1048,7 +1053,7 @@ class SettingsBlockerService : Service() {
             // tight loop. This is especially important when usage access is already granted and the
             // app keeps seeing the same Settings screen repeatedly.
             val minGap = if (force) 100L else 600L
-            if (now - lastDismissKillMs < minGap) return
+            if (hasResumed == null && now - lastDismissKillMs < minGap) return
 
             lastDismissKillMs = now
             if (force) {
@@ -1088,7 +1093,8 @@ class SettingsBlockerService : Service() {
                 //      no OEM block, brings the existing ArrowPuzzleActivity to front immediately.
                 //   2. startActivity with REORDER_TO_FRONT (safe: no task destruction, just reorders).
                 //   3. startActivity with CLEAR_TASK (original behavior, works on Samsung/stock Android).
-                Handler(Looper.getMainLooper()).post {
+                val handler = Handler(Looper.getMainLooper())
+                handler.post {
                     // Step 1: moveToFront() — works on Oplus/Vivo from Service context
                     var movedToFront = false
                     try {
@@ -1106,14 +1112,14 @@ class SettingsBlockerService : Service() {
                             if (base == targetCls.name || top == targetCls.name) {
                                 task.moveToFront()
                                 movedToFront = true
-                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded (base=$base, top=$top)")
+                                android.util.Log.i("SettingsBlocker", "Requested moveToFront (base=$base, top=$top)")
                                 break
                             }
                         }
                     } catch (e: Exception) {
                         android.util.Log.w("SettingsBlocker", "moveToFront() failed: ${e.message}")
                     }
-                    if (!movedToFront) {
+                    fun reorderToFront() {
                         // Step 2: startActivity with REORDER_TO_FRONT (no task destruction, safe on all OEMs)
                         val reorderIntent = Intent(context, targetCls).apply {
                             action = ACTION_INTERCEPTED_SETTINGS
@@ -1130,6 +1136,17 @@ class SettingsBlockerService : Service() {
                         } catch (e2: Exception) {
                             android.util.Log.w("SettingsBlocker", "startActivity(REORDER_TO_FRONT) also failed: ${e2.message}")
                         }
+                    }
+                    if (hasResumed != null) {
+                        handler.postDelayed({
+                            if (!hasResumed()) {
+                                reorderToFront()
+                            }
+                        }, 300L)
+                        return@post
+                    }
+                    if (!movedToFront) {
+                        reorderToFront()
                     }
                     if (!movedToFront) {
                         // Step 3: Original CLEAR_TASK intent — works on Samsung/stock Android
