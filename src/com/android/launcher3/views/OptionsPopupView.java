@@ -254,7 +254,8 @@ public class OptionsPopupView<T extends Context & ActivityContext> extends Arrow
     @Nullable
     public static WidgetsFullSheet openWidgets(Launcher launcher) {
         if (launcher.getPackageManager().isSafeMode()) {
-            Toast.makeText(launcher, R.string.safemode_widget_error, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    launcher, launcher.getString(R.string.safemode_widget_error));
             return null;
         } else {
             AbstractFloatingView floatingView = AbstractFloatingView.getTopOpenViewWithType(
@@ -286,7 +287,7 @@ public class OptionsPopupView<T extends Context & ActivityContext> extends Arrow
             String message = launcher.getStringCache() != null
                     ? launcher.getStringCache().disabledByAdminMessage
                     : launcher.getString(R.string.msg_disabled_by_admin);
-            Toast.makeText(launcher, message, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(launcher, message);
             return false;
         }
         Intent intent = new Intent(Intent.ACTION_SET_WALLPAPER)

@@ -335,9 +335,8 @@ public interface ActivityContext {
             }
             return options.onEndCallback;
         } catch (PendingIntent.CanceledException e) {
-            Toast.makeText(v.getContext(),
-                    v.getContext().getResources().getText(R.string.shortcut_not_available),
-                    Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(v.getContext(),
+                    v.getContext().getString(R.string.shortcut_not_available));
         }
         return null;
     }
@@ -357,7 +356,8 @@ public interface ActivityContext {
         Preconditions.assertUIThread();
         Context context = (Context) this;
         if (isAppBlockedForSafeMode() && !PackageManagerHelper.isSystemApp(context, intent)) {
-            Toast.makeText(context, R.string.safemode_shortcut_error, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    context, context.getString(R.string.safemode_shortcut_error));
             return null;
         }
 
@@ -397,7 +397,8 @@ public interface ActivityContext {
             }
             return options.onEndCallback;
         } catch (NullPointerException | ActivityNotFoundException | SecurityException e) {
-            Toast.makeText(context, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    context, context.getString(R.string.activity_not_found));
             Log.e(TAG, "Unable to launch. tag=" + item + " intent=" + intent, e);
         }
         return null;

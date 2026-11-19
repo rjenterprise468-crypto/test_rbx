@@ -291,11 +291,8 @@ public class SecondaryDropTarget extends ButtonDropTarget implements OnAlarmList
         if (cn == null) {
             // System applications cannot be installed. For now, show a toast explaining that.
             // We may give them the option of disabling apps this way.
-            Toast.makeText(
-                    getContext(),
-                    R.string.uninstall_system_app_text,
-                    Toast.LENGTH_SHORT
-                ).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    getContext(), getContext().getString(R.string.uninstall_system_app_text));
             return null;
         }
         if (cn.getPackageName().equals(getContext().getPackageName())) {

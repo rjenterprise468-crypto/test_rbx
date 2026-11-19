@@ -201,7 +201,8 @@ public class PackageManagerHelper {
             try {
                 mLauncherApps.startAppDetailsActivity(componentName, info.user, sourceBounds, opts);
             } catch (SecurityException | ActivityNotFoundException e) {
-                Toast.makeText(mContext, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+                app.lawnchair.ui.CustomNoticeToast.show(
+                        mContext, mContext.getString(R.string.activity_not_found));
                 Log.e(TAG, "Unable to launch settings", e);
             }
         }

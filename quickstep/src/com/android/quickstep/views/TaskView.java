@@ -1722,7 +1722,8 @@ public class TaskView extends FrameLayout implements Reusable {
             msg += " (task=" + mTask.key.baseIntent + " userId=" + mTask.key.userId + ")";
         }
         Log.w(tag, msg);
-        Toast.makeText(getContext(), R.string.activity_not_available, LENGTH_SHORT).show();
+        app.lawnchair.ui.CustomNoticeToast.show(
+                getContext(), getContext().getString(R.string.activity_not_available));
     }
 
     /**

@@ -6730,11 +6730,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         if (now - lastBackPressTime > 2000L) {
             lastBackPressTime = now
-            try {
-                CustomNoticeToast.show(this, "Press back again to exit")
-            } catch (_: Exception) {
-                android.widget.Toast.makeText(this, "Press back again to exit", android.widget.Toast.LENGTH_SHORT).show()
-            }
+            CustomNoticeToast.show(this, "Press back again to exit")
         } else {
             lastBackPressTime = 0L
             showExitConfirmationDialog()

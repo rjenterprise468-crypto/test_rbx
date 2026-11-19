@@ -141,7 +141,8 @@ public class ItemClickHandler {
      */
     private static void onClickPendingWidget(PendingAppWidgetHostView v, Launcher launcher) {
         if (launcher.getPackageManager().isSafeMode()) {
-            Toast.makeText(launcher, R.string.safemode_widget_error, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    launcher, launcher.getString(R.string.safemode_widget_error));
             return;
         }
 

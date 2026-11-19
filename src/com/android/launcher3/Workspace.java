@@ -2395,7 +2395,7 @@ public class Workspace<T extends View & PageIndicator> extends PagedView<T>
         int strId = mLauncher.isHotseatLayout(dropTargetLayout)
                 ? R.string.hotseat_out_of_space
                 : R.string.out_of_space;
-        Toast.makeText(mLauncher, mLauncher.getString(strId), Toast.LENGTH_SHORT).show();
+        app.lawnchair.ui.CustomNoticeToast.show(mLauncher, mLauncher.getString(strId));
         StatsLogManager.StatsLogger logger = mStatsLogManager.logger().withItemInfo(itemInfo);
         if (logInstanceId != null) {
             logger = logger.withInstanceId(logInstanceId);

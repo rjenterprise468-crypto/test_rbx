@@ -176,12 +176,10 @@ object TaskShortcutFactory {
             if (task != null) {
                 try {
                     iam.forceStopPackage(task.key.packageName, UserHandle.USER_CURRENT)
-                    val appKilled = Toast.makeText(
+                    app.lawnchair.ui.CustomNoticeToast.show(
                         mActivity,
-                        R.string.task_menu_force_stop,
-                        Toast.LENGTH_SHORT,
+                        mActivity.getString(R.string.task_menu_force_stop),
                     )
-                    appKilled.show()
                     val rv: RecentsView<LawnchairLauncher, *> = mActivity.getOverviewPanel()
                     rv.dismissTask(mTaskView, true, true)
                 } catch (e: RemoteException) {

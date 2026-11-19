@@ -159,8 +159,8 @@ public final class FlagTogglerPrefUi {
 
     public void onStop() {
         if (anyChanged()) {
-            Toast.makeText(mContext, "Flag won't be applied until you restart launcher",
-                    Toast.LENGTH_LONG).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    mContext, "Flag won't be applied until you restart launcher");
         }
     }
 

@@ -105,7 +105,7 @@ fun RestoreBackupScreen(
                 val context = LocalContext.current
                 val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
                 DisposableEffect(null) {
-                    Toast.makeText(context, R.string.invalid_backup_file, Toast.LENGTH_SHORT).show()
+                    app.lawnchair.ui.CustomNoticeToast.show(context, context.getString(R.string.invalid_backup_file))
                     backDispatcher?.onBackPressed()
                     onDispose { }
                 }
@@ -137,11 +137,11 @@ fun ColumnScope.RestoreBackupOptions(
             restoringBackup = true
             try {
                 backup.restore(contents)
-                Toast.makeText(context, R.string.backup_restore_success, Toast.LENGTH_SHORT).show()
+                app.lawnchair.ui.CustomNoticeToast.show(context, context.getString(R.string.backup_restore_success))
                 restartLauncher(context)
             } catch (t: Throwable) {
                 Log.e("RestoreBackupScreen", "failed to restore backup", t)
-                Toast.makeText(context, R.string.backup_restore_error, Toast.LENGTH_SHORT).show()
+                app.lawnchair.ui.CustomNoticeToast.show(context, context.getString(R.string.backup_restore_error))
             }
             restoringBackup = false
         }

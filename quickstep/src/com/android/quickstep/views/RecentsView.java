@@ -710,8 +710,6 @@ public abstract class RecentsView<ACTIVITY_TYPE extends StatefulActivity<STATE_T
     private TaskView mSecondSplitHiddenView;
     @Nullable
     private SplitBounds mSplitBoundsConfig;
-    private final Toast mSplitUnsupportedToast = Toast.makeText(getContext(),
-            R.string.toast_split_app_unsupported, Toast.LENGTH_SHORT);
 
     @Nullable
     private SplitSelectSource mSplitSelectSource;
@@ -4929,7 +4927,8 @@ public abstract class RecentsView<ACTIVITY_TYPE extends StatefulActivity<STATE_T
         if (task != null) {
             if (!task.isDockable) {
                 // Task does not support split screen
-                mSplitUnsupportedToast.show();
+                app.lawnchair.ui.CustomNoticeToast.show(
+                        getContext(), getContext().getString(R.string.toast_split_app_unsupported));
                 Log.w(TAG, splitFailureMessage("confirmSplitSelect",
                         "selected Task (" + task.key.getPackageName()
                                 + ") is not dockable / does not support splitscreen"));

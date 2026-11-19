@@ -950,8 +950,8 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     try {
                         if (mIsSafeModeEnabled && !PackageManagerHelper.isSystemApp(this, intent)) {
-                            Toast.makeText(this, R.string.safemode_shortcut_error,
-                                    Toast.LENGTH_SHORT).show();
+                            app.lawnchair.ui.CustomNoticeToast.show(
+                                    this, getString(R.string.safemode_shortcut_error));
                         } else if (info.isPromise()) {
                             TestLogging.recordEvent(
                                     TestProtocol.SEQUENCE_MAIN, "start: taskbarPromiseIcon");
@@ -974,8 +974,8 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
                     } catch (NullPointerException
                              | ActivityNotFoundException
                              | SecurityException e) {
-                        Toast.makeText(this, R.string.activity_not_found, Toast.LENGTH_SHORT)
-                                .show();
+                        app.lawnchair.ui.CustomNoticeToast.show(
+                                this, getString(R.string.activity_not_found));
                         Log.e(TAG, "Unable to launch. tag=" + info + " intent=" + intent, e);
                         return;
                     }
@@ -1052,8 +1052,8 @@ public class TaskbarActivityContext extends BaseTaskbarContext {
                         intent.getComponent(), info.user, intent.getSourceBounds(), null);
             }
         } catch (NullPointerException | ActivityNotFoundException | SecurityException e) {
-            Toast.makeText(this, R.string.activity_not_found, Toast.LENGTH_SHORT)
-                    .show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    this, getString(R.string.activity_not_found));
             Log.e(TAG, "Unable to launch. tag=" + info + " intent=" + intent, e);
         }
     }

@@ -2348,7 +2348,8 @@ public abstract class AbsSwipeUpHandler<T extends StatefulActivity<S>, Q extends
                 }, true /* freezeTaskList */);
             } else {
                 mActivityInterface.onLaunchTaskFailed();
-                Toast.makeText(mContext, R.string.activity_not_available, LENGTH_SHORT).show();
+                app.lawnchair.ui.CustomNoticeToast.show(
+                        mContext, mContext.getString(R.string.activity_not_available));
                 if (mRecentsAnimationController != null) {
                     mRecentsAnimationController.finish(true /* toRecents */, null);
                 }

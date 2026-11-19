@@ -260,7 +260,8 @@ public class LauncherWidgetHolder {
             mWidgetHost.startAppWidgetConfigureActivityForResult(activity, widgetId, 0, requestCode,
                     getConfigurationActivityOptions(activity, widgetId));
         } catch (ActivityNotFoundException | SecurityException e) {
-            Toast.makeText(activity, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    activity, activity.getString(R.string.activity_not_found));
             sendActionCancelled(activity, requestCode);
         }
     }

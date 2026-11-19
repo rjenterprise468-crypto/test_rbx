@@ -180,7 +180,7 @@ public class DeepShortcutTextView extends BubbleTextView {
         CharSequence msg = Utilities.wrapForTts(
                 getContext().getText(R.string.long_press_shortcut_to_add),
                 getContext().getString(R.string.long_accessible_way_to_add_shortcut));
-        mInstructionToast = Toast.makeText(getContext(), msg, Toast.LENGTH_SHORT);
-        mInstructionToast.show();
+        app.lawnchair.ui.CustomNoticeToast.show(getContext(), msg.toString());
+        mInstructionToast = null;
     }
 }

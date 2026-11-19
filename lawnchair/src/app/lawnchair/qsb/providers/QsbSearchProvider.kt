@@ -105,11 +105,10 @@ sealed class QsbSearchProvider(
                     ),
                 )
             } catch (_: Exception) {
-                Toast.makeText(
+                app.lawnchair.ui.CustomNoticeToast.show(
                     context,
                     context.getString(R.string.error_no_market_or_browser_installed),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                )
             }
         }
     }

@@ -98,10 +98,10 @@ fun CreateBackupScreen(
             try {
                 LawnchairBackup.create(context, contents, screenshot, uri)
                 navController.popBackStack()
-                Toast.makeText(context, R.string.backup_create_success, Toast.LENGTH_SHORT).show()
+                app.lawnchair.ui.CustomNoticeToast.show(context, context.getString(R.string.backup_create_success))
             } catch (t: Throwable) {
                 Log.e("CreateBackupScreen", "failed to create backup", t)
-                Toast.makeText(context, R.string.backup_create_error, Toast.LENGTH_SHORT).show()
+                app.lawnchair.ui.CustomNoticeToast.show(context, context.getString(R.string.backup_create_error))
                 runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
             }
             creatingBackup = false

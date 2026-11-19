@@ -306,9 +306,8 @@ public abstract class BaseWidgetSheet extends AbstractSlideInView<Launcher>
         CharSequence msg = Utilities.wrapForTts(
                 context.getText(R.string.long_press_widget_to_add),
                 context.getString(R.string.long_accessible_way_to_add));
-        toast = Toast.makeText(context, msg, Toast.LENGTH_SHORT);
-        toast.show();
-        return toast;
+        app.lawnchair.ui.CustomNoticeToast.show(context, msg.toString());
+        return null;
     }
 
     /**
@@ -323,9 +322,8 @@ public abstract class BaseWidgetSheet extends AbstractSlideInView<Launcher>
         CharSequence msg = Utilities.wrapForTts(
                 context.getText(R.string.long_press_shortcut_to_add),
                 context.getString(R.string.long_accessible_way_to_add_shortcut));
-        toast = Toast.makeText(context, msg, Toast.LENGTH_SHORT);
-        toast.show();
-        return toast;
+        app.lawnchair.ui.CustomNoticeToast.show(context, msg.toString());
+        return null;
     }
 
     /** Shows education tip on top center of {@code view} if view is laid out. */

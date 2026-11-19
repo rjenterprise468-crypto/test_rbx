@@ -51,7 +51,7 @@ sealed interface SearchResultView {
         searchTargetIntent.resolveActivity(context.packageManager)?.let {
             context.startActivity(searchTargetIntent)
         } ?: run {
-            Toast.makeText(context, "No app found to handle this action", Toast.LENGTH_SHORT).show()
+            app.lawnchair.ui.CustomNoticeToast.show(context, "No app found to handle this action")
         }
     }
 

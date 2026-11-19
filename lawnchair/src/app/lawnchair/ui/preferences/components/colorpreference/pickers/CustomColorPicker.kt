@@ -264,11 +264,10 @@ private fun HexColorPicker(
                 val clip =
                     ClipData.newPlainText(context.getString(R.string.hex), textFieldValue.text)
                 clipboardManager.setPrimaryClip(clip)
-                Toast.makeText(
+                app.lawnchair.ui.CustomNoticeToast.show(
                     context,
                     context.getString(R.string.copied_toast),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                )
             },
         )
 

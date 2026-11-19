@@ -96,9 +96,11 @@ public abstract class ShortcutConfigActivityInfo implements ComponentWithLabelAn
             activity.startActivityForResult(intent, requestCode);
             return true;
         } catch (ActivityNotFoundException e) {
-            Toast.makeText(activity, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    activity, activity.getString(R.string.activity_not_found));
         } catch (SecurityException e) {
-            Toast.makeText(activity, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+            app.lawnchair.ui.CustomNoticeToast.show(
+                    activity, activity.getString(R.string.activity_not_found));
             Log.e(TAG, "Launcher does not have the permission to launch " + intent
                     + ". Make sure to create a MAIN intent-filter for the corresponding activity "
                     + "or use the exported attribute for this activity.", e);
@@ -147,7 +149,8 @@ public abstract class ShortcutConfigActivityInfo implements ComponentWithLabelAn
                         options.toBundle());
                 return true;
             } catch (IntentSender.SendIntentException e) {
-                Toast.makeText(activity, R.string.activity_not_found, Toast.LENGTH_SHORT).show();
+                app.lawnchair.ui.CustomNoticeToast.show(
+                        activity, activity.getString(R.string.activity_not_found));
                 return false;
             }
         }

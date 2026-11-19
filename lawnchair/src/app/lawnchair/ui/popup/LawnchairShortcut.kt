@@ -148,7 +148,7 @@ class LawnchairShortcut {
                     context.startActivity(intent)
                 } catch (t: Throwable) {
                     android.util.Log.e("LawnchairShortcut", "Failed to start uninstall", t)
-                    Toast.makeText(context, "Failed to uninstall", Toast.LENGTH_SHORT).show()
+                    app.lawnchair.ui.CustomNoticeToast.show(context, "Failed to uninstall")
                 }
             }
         }
