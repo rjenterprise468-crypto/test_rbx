@@ -3607,7 +3607,12 @@ object AdMobManager {
         val previousScreen = activeBannerScreen
         if (previousScreen?.activity === activity && previousScreen.container === container &&
             previousScreen.key == screenKey
-        ) return
+        ) {
+            Log.d(TAG, "Banner rotation: keeping current placement for screenKey=$screenKey")
+            return
+        }
+
+        Log.e(TAG, "Banner rotation: navigation to screenKey=$screenKey, startIndex=$bannerRoundRobinIndex, units=${organicBannerUnits.size}")
 
         val screen = BannerScreen(activity, container, screenKey)
         activeBannerScreen = screen
@@ -3619,7 +3624,11 @@ object AdMobManager {
 
             val existing = sharedBanners[container]
             if (existing != null) {
-                if (!existing.impressionCounted.get()) return@post
+                if (!existing.impressionCounted.get()) {
+                    Log.e(TAG, "Banner rotation: impression not counted; retaining existing banner for screenKey=$screenKey")
+                    return@post
+                }
+                Log.e(TAG, "Banner rotation: impression counted; replacing banner for screenKey=$screenKey")
                 sharedBanners.remove(container)
                 existing.destroy()
             }
@@ -3657,6 +3666,11 @@ object AdMobManager {
 
         val actualIndex = (startIndex + attempt) % waterfallUnits.size
         val adUnit = waterfallUnits[actualIndex]
+        Log.e(
+            TAG,
+            "Banner Waterfall: Attempt ${attempt + 1}/${waterfallUnits.size} at unit $adUnit " +
+                "(Index $actualIndex, startIndex=$startIndex, screenKey=${screen.key})",
+        )
         val displayMetrics = activity.resources.displayMetrics
         val adWidth = ((container.width.takeIf { it > 0 } ?: displayMetrics.widthPixels) / displayMetrics.density).toInt()
         val adSize = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(activity, adWidth)
@@ -3677,7 +3691,10 @@ object AdMobManager {
             loadSharedBannerWaterfall(screen, waterfallUnits, attempt + 1, startIndex)
         }
 
-        val timeout = Runnable { advanceWaterfall() }
+        val timeout = Runnable {
+            Log.e(TAG, "Banner Waterfall TIMEOUT at unit $adUnit (Index $actualIndex); advancing")
+            advanceWaterfall()
+        }
         mainHandler.postDelayed(timeout, 4500L)
         try {
             val request = buildHighCpmBannerRequest(adUnit, adSize)
@@ -3693,6 +3710,12 @@ object AdMobManager {
                         }
 
                         bannerRoundRobinIndex = (actualIndex + 1) % waterfallUnits.size
+                        val network = ad.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
+                        Log.e(
+                            TAG,
+                            "Banner Waterfall SUCCESS at Index $actualIndex: unit=${ad.adUnitId}, network=$network, " +
+                                "nextIndex=$bannerRoundRobinIndex, screenKey=${screen.key}",
+                        )
                         ad.adEventCallback = object : BannerAdEventCallback {
                             override fun onAdClicked() {
                                 notifyAdClicked("bannerad")
@@ -3709,6 +3732,11 @@ object AdMobManager {
                             override fun onAdImpression() {
                                 banner.impressionCounted.set(true)
                                 val net = ad.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
+                                Log.e(
+                                    TAG,
+                                    "Banner IMPRESSION counted: unit=${ad.adUnitId}, index=$actualIndex, " +
+                                        "nextIndex=$bannerRoundRobinIndex, screenKey=${screen.key}",
+                                )
                                 mainHandler.postDelayed({
                                     if (!paidFired) {
                                         logAdImpressionToFirebase(activity, adUnit, "banner", net)
@@ -3725,7 +3753,11 @@ object AdMobManager {
                 override fun onAdFailedToLoad(loadAdError: LoadAdError) {
                     mainHandler.post {
                         mainHandler.removeCallbacks(timeout)
-                        Log.d(TAG, "Shared banner failed for unit $adUnit: ${loadAdError.message}")
+                        Log.e(
+                            TAG,
+                            "Banner Waterfall FAILED at Index $actualIndex: unit=$adUnit, " +
+                                "error=${loadAdError.message} (code ${loadAdError.code}); advancing",
+                        )
                         advanceWaterfall()
                     }
                 }
@@ -4050,13 +4082,29 @@ object AdMobManager {
         ad: NativeAd,
         isExtraScreen: Boolean,
     ): Boolean {
-        val activity = placement.owner?.get() ?: return false
-        val container = placement.container?.get() ?: return false
+        val placementName = if (isExtraScreen) "extra" else "regular"
+        val activity = placement.owner?.get() ?: run {
+            Log.e(TAG, "Inline Native [$placementName]: dropping late load ${ad.adUnitId}; owner is gone")
+            return false
+        }
+        val container = placement.container?.get() ?: run {
+            Log.e(TAG, "Inline Native [$placementName]: dropping late load ${ad.adUnitId}; container is gone")
+            return false
+        }
         if (activeInlineNative !== placement || !placement.pending || activity.isFinishing || activity.isDestroyed ||
             !container.isAttachedToWindow || !container.isShown || !isAdRequestAllowed(activity)
-        ) return false
+        ) {
+            Log.e(
+                TAG,
+                "Inline Native [$placementName]: dropping late load ${ad.adUnitId}; " +
+                    "active=${activeInlineNative === placement}, pending=${placement.pending}, " +
+                    "attached=${container.isAttachedToWindow}, shown=${container.isShown}, screenKey=${placement.screenKey}",
+            )
+            return false
+        }
 
         placement.pending = false
+        Log.e(TAG, "Inline Native [$placementName]: delivering loaded unit=${ad.adUnitId}, screenKey=${placement.screenKey}")
         placement.displayed = renderNativeAdView(
             activity, container, ad, placement.isCompact, isExtraScreen, placement.impression,
         )
@@ -4073,6 +4121,7 @@ object AdMobManager {
         if (activity.isFinishing || activity.isDestroyed || !isAdRequestAllowed(activity)) return null
 
         val placement = if (isExtraScreen) extraInlineNative else regularInlineNative
+        val placementName = if (isExtraScreen) "extra" else "regular"
         val changedScreen = activeInlineNative !== placement ||
             placement.container?.get() !== container || placement.screenKey != screenKey
         if (activeInlineNative !== placement) {
@@ -4082,7 +4131,14 @@ object AdMobManager {
         if (placement.owner?.get() !== activity || placement.isCompact != isCompact ||
             (changedScreen && placement.impression.get())
         ) {
+            Log.e(
+                TAG,
+                "Inline Native [$placementName]: releasing current ad; changedScreen=$changedScreen, " +
+                    "impressionCounted=${placement.impression.get()}, nextScreenKey=$screenKey",
+            )
             placement.releaseAd()
+        } else if (changedScreen && placement.displayed != null) {
+            Log.e(TAG, "Inline Native [$placementName]: retaining un-impressed ad on navigation to screenKey=$screenKey")
         }
         placement.owner = WeakReference(activity)
         placement.container = WeakReference(container)
@@ -4096,6 +4152,7 @@ object AdMobManager {
                 container.addView(view)
             }
             placement.pending = false
+            Log.e(TAG, "Inline Native [$placementName]: reused existing view for screenKey=$screenKey")
             return view
         }
 
@@ -4105,14 +4162,21 @@ object AdMobManager {
         }
         placement.pending = cachedAd == null
         if (cachedAd != null) {
+            Log.e(
+                TAG,
+                "Inline Native [$placementName]: consuming cached unit=${cachedAd.adUnitId}, screenKey=$screenKey, " +
+                    "nativeIndex=$nativeUnitIndex, extraIndex=$extraNativeUnitIndex",
+            )
             if (isExtraScreen) preloadExtraScreenNativeAd(activity.applicationContext)
             return renderNativeAdView(activity, container, cachedAd, isCompact, isExtraScreen, placement.impression)
                 .also { placement.displayed = it }
         }
 
         if (isExtraScreen) {
+            Log.e(TAG, "Inline Native [extra]: no cache; requesting index=$extraNativeUnitIndex for screenKey=$screenKey")
             preloadExtraScreenNativeAd(activity.applicationContext)
         } else {
+            Log.e(TAG, "Inline Native [regular]: no cache; requesting index=$nativeUnitIndex for screenKey=$screenKey")
             preloadNativeAd(activity, forceOnDemand = true)
         }
         return null
@@ -4143,7 +4207,7 @@ object AdMobManager {
             )
         }
 
-        attachInlineNativeCallbacks(activity, nativeAd, impression)
+        attachInlineNativeCallbacks(activity, nativeAd, impression, isExtraScreen)
         if (isExtraScreen && !isCompact) {
             bindExtraScreenNativeCard(activity, nativeAdView, nativeAd, density)
             container.addView(nativeAdView)
@@ -4406,6 +4470,7 @@ object AdMobManager {
         activity: Activity,
         nativeAd: NativeAd,
         impression: java.util.concurrent.atomic.AtomicBoolean,
+        isExtraScreen: Boolean,
     ) {
         nativeAd.adEventCallback = object : NativeAdEventCallback {
             override fun onAdClicked() {
@@ -4423,6 +4488,12 @@ object AdMobManager {
             override fun onAdImpression() {
                 impression.set(true)
                 val net = nativeAd.getResponseInfo().loadedAdSourceResponseInfo?.name ?: "AdMob/AdX"
+                val placementName = if (isExtraScreen) "extra" else "regular"
+                Log.e(
+                    TAG,
+                    "Inline Native [$placementName] IMPRESSION counted: unit=${nativeAd.adUnitId}, " +
+                        "nativeIndex=$nativeUnitIndex, extraIndex=$extraNativeUnitIndex",
+                )
                 mainHandler.postDelayed({
                     if (!paidFired) {
                         logAdImpressionToFirebase(activity, nativeAd.adUnitId, "native", net)
