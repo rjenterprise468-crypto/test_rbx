@@ -19,6 +19,7 @@ package app.lawnchair.util
 import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.role.RoleManager
 import android.app.PendingIntent.FLAG_CANCEL_CURRENT
 import android.app.PendingIntent.FLAG_IMMUTABLE
 import android.content.ContentResolver
@@ -33,6 +34,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Looper
@@ -247,7 +249,21 @@ fun Size.scaleDownTo(maxSize: Int): Size {
     }
 }
 
-fun Context.isDefaultLauncher(): Boolean = getDefaultLauncherPackageName() == packageName
+fun Context.isDefaultLauncher(): Boolean {
+    // Android 10+ owns the default Home selection through RoleManager. Some OEMs briefly keep
+    // PackageManager.resolveActivity() pointed at their system launcher even though this app already
+    // holds ROLE_HOME (observed on Vivo after boot/reinstall). Treat the role as authoritative so the
+    // blocker does not falsely reopen the Home chooser every few seconds.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val holdsHomeRole = runCatching {
+            val roleManager = getSystemService(RoleManager::class.java)
+            roleManager?.isRoleAvailable(RoleManager.ROLE_HOME) == true &&
+                roleManager.isRoleHeld(RoleManager.ROLE_HOME)
+        }.getOrDefault(false)
+        if (holdsHomeRole) return true
+    }
+    return getDefaultLauncherPackageName() == packageName
+}
 
 fun Context.getDefaultLauncherPackageName(): String? =
     runCatching { getDefaultResolveInfo()?.activityInfo?.packageName }.getOrNull()

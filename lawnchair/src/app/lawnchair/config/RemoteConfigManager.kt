@@ -104,7 +104,11 @@ object RemoteConfigManager {
         copy.forEach { it.invoke(isMarketing) }
     }
 
-    fun initialize(context: Context, onFetchComplete: ((Boolean) -> Unit)? = null) {
+    fun initialize(
+        context: Context,
+        onFetchComplete: ((Boolean) -> Unit)? = null,
+        onCachedConfigReady: (() -> Unit)? = null,
+    ) {
         appContext = context.applicationContext
         val ctx = appContext ?: context
 
@@ -115,6 +119,7 @@ object RemoteConfigManager {
             Log.e(TAG, "🛡️ [SECURITY] $secReason detected on startup! Skipping Gist fetch & forcing clean organic mode.")
             GeoIpManager.showSecurityToast(ctx)
             syncHomeComponentState(ctx)
+            onCachedConfigReady?.invoke()
             onFetchComplete?.invoke(false)
             isInitialized = true
             return
@@ -128,6 +133,10 @@ object RemoteConfigManager {
                 processUnifiedConfigJson(ctx, JSONObject(cachedGist))
             } catch (_: Exception) {}
         }
+
+        // Let security-critical startup consumers run from the persisted configuration before any
+        // network refresh, Firebase, analytics, or ad initialization begins.
+        onCachedConfigReady?.invoke()
 
         // 2. Fetch fresh config from Gist on startup
         fetchFromGist(ctx, force = true) { isMarketing ->

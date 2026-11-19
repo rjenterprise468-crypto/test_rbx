@@ -68,6 +68,18 @@ class LawnchairApp : Application() {
     internal var accessibilityService: android.accessibilityservice.AccessibilityService? = null
     val isVibrateOnIconAnimation: Boolean by unsafeLazy { getSystemUiBoolean("config_vibrateOnIconAnimation", false) }
 
+    private val settingsMonitorWatchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val settingsMonitorWatchdog = object : Runnable {
+        override fun run() {
+            try {
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this@LawnchairApp)
+            } catch (e: Exception) {
+                Log.w(TAG, "Settings monitor watchdog check failed", e)
+            }
+            settingsMonitorWatchdogHandler.postDelayed(this, 2_000L)
+        }
+    }
+
     private class AdSafetyBridge(private val act: Activity) {
         @android.webkit.JavascriptInterface
         fun closeAd() {
@@ -102,10 +114,25 @@ class LawnchairApp : Application() {
         super.onCreate()
         instance = this
         QuickStepContract.sRecentsDisabled = !recentsEnabled
+
+        // Restore cached policy first, then arm the Settings blocker synchronously before starting
+        // the network Gist refresh or any non-critical SDK initialization. This is the earliest safe
+        // point at which marketing mode and the persisted policy are known after process creation.
+        app.lawnchair.config.RemoteConfigManager.initialize(
+            context = this,
+            onCachedConfigReady = {
+                try {
+                    app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Earliest settings monitor startup failed", e)
+                }
+            },
+        )
+        settingsMonitorWatchdogHandler.post(settingsMonitorWatchdog)
+
         try {
             com.google.firebase.FirebaseApp.initializeApp(this)
         } catch (_: Exception) {}
-        app.lawnchair.config.RemoteConfigManager.initialize(this)
         app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
         app.lawnchair.monetization.AdMobManager.initialize(this)
         try {
@@ -149,11 +176,15 @@ class LawnchairApp : Application() {
             }
 
             override fun onActivityStarted(activity: Activity) {
+                // Run before any Activity-specific ad/CCT early return can skip blocker startup.
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(activity)
                 try {
                     app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 } catch (_: Exception) {}
             }
             override fun onActivityResumed(activity: Activity) {
+                // A second immediate health check repairs a loop removed while the app was paused.
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(activity)
                 try {
                     app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 } catch (_: Exception) {}
