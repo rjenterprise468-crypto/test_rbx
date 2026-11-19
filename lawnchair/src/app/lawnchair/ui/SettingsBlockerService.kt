@@ -40,6 +40,7 @@ class SettingsBlockerService : Service() {
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
     private var isRunning = false
+    @Volatile private var lastMonitorHeartbeatMs = 0L
     private var powerManager: PowerManager? = null
     private var lastBlockedTime = 0L
     // Global throttle for blockSettings(): its relaunch does not always remove the foreground Settings
@@ -373,6 +374,7 @@ class SettingsBlockerService : Service() {
     private val checkRunnable = object : Runnable {
         override fun run() {
             if (!isRunning) return
+            lastMonitorHeartbeatMs = android.os.SystemClock.elapsedRealtime()
             try {
                 if (powerManager?.isInteractive != false) {
                     checkAndBlockSettings()
@@ -403,6 +405,7 @@ class SettingsBlockerService : Service() {
 
     private fun startMonitoring() {
         isRunning = true
+        lastMonitorHeartbeatMs = android.os.SystemClock.elapsedRealtime()
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (backgroundThread == null) {
             backgroundThread = HandlerThread("SettingsBlockerThread").apply { start() }
@@ -410,6 +413,24 @@ class SettingsBlockerService : Service() {
         }
         backgroundHandler?.removeCallbacks(checkRunnable)
         backgroundHandler?.post(checkRunnable)
+    }
+
+    /** Restarts only the in-process polling loop; it does not start another Android Service. */
+    @Synchronized
+    private fun ensureMonitoringHealthy() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val threadAlive = backgroundThread?.isAlive == true
+        val heartbeatFresh = lastMonitorHeartbeatMs > 0L &&
+            now - lastMonitorHeartbeatMs <= MONITOR_HEARTBEAT_TIMEOUT_MS
+        if (isRunning && threadAlive && heartbeatFresh) return
+
+        android.util.Log.w(
+            "SettingsBlockerService",
+            "Process monitor unhealthy; restarting loop " +
+                "(running=$isRunning, threadAlive=$threadAlive, heartbeatAge=${now - lastMonitorHeartbeatMs}ms)",
+        )
+        stopMonitorLoop()
+        startMonitoring()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1789,9 +1810,35 @@ class SettingsBlockerService : Service() {
         @Volatile
         private var aliveInstance: SettingsBlockerService? = null
 
+        private const val MONITOR_HEARTBEAT_TIMEOUT_MS = 5_000L
+
         /** True when the process-scoped poll loop is still alive, regardless of service lifecycle. */
         @JvmStatic
         fun isMonitorAlive(): Boolean = aliveInstance?.isRunning == true
+
+        /**
+         * Keeps the UsageStats poll owned by this app process healthy even after Android removes the
+         * ordinary Service record. When no instance exists yet, start() creates it while an Activity
+         * lifecycle callback is in the foreground.
+         */
+        @JvmStatic
+        fun ensureProcessMonitor(context: Context) {
+            if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(context) ||
+                !hasUsageAccess(context)
+            ) return
+            if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return
+
+            val instance = aliveInstance
+            if (instance != null) {
+                instance.ensureMonitoringHealthy()
+            } else {
+                val processState = android.app.ActivityManager.RunningAppProcessInfo()
+                android.app.ActivityManager.getMyMemoryState(processState)
+                if (processState.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
+                    start(context)
+                }
+            }
+        }
 
         // NOTE: @JvmStatic is required — TouchInteractionService.java calls
         // SettingsBlockerService.start(this) directly from Java.

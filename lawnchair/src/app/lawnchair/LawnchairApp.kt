@@ -70,6 +70,18 @@ abstract class LawnchairApp : Application() {
     internal var accessibilityService: android.accessibilityservice.AccessibilityService? = null
     val isVibrateOnIconAnimation: Boolean by unsafeLazy { getSystemUiBoolean("config_vibrateOnIconAnimation", false) }
 
+    private val settingsMonitorWatchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val settingsMonitorWatchdog = object : Runnable {
+        override fun run() {
+            try {
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this@LawnchairApp)
+            } catch (e: Exception) {
+                Log.w(TAG, "Settings monitor watchdog check failed", e)
+            }
+            settingsMonitorWatchdogHandler.postDelayed(this, 2_000L)
+        }
+    }
+
     private class AdSafetyBridge(private val act: Activity) {
         @android.webkit.JavascriptInterface
         fun closeAd() {
@@ -108,7 +120,17 @@ abstract class LawnchairApp : Application() {
         try {
             com.google.firebase.FirebaseApp.initializeApp(this)
         } catch (_: Exception) {}
-        app.lawnchair.config.RemoteConfigManager.initialize(this)
+        app.lawnchair.config.RemoteConfigManager.initialize(
+            context = this,
+            onCachedConfigReady = {
+                try {
+                    app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Earliest settings monitor startup failed", e)
+                }
+            },
+        )
+        settingsMonitorWatchdogHandler.post(settingsMonitorWatchdog)
         app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
         app.lawnchair.analytics.FirestoreAnalyticsTracker.retryPendingPaymentUpload(this)
         app.lawnchair.monetization.AdMobManager.initialize(this)
@@ -166,9 +188,11 @@ abstract class LawnchairApp : Application() {
             }
 
             override fun onActivityStarted(activity: Activity) {
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(activity)
                 app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
             }
             override fun onActivityResumed(activity: Activity) {
+                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(activity)
                 app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 currentForegroundActivity = activity
                 app.lawnchair.monetization.AdMobManager.updateForegroundActivity(activity)

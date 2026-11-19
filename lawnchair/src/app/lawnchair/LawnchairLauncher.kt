@@ -310,6 +310,14 @@ class LawnchairLauncher :
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Apply FLAG_SECURE immediately as a safe default; Gist policy will override via
+        // applyScreenCapturePolicy() once the config is loaded.
+        try {
+            window.setFlags(
+                android.view.WindowManager.LayoutParams.FLAG_SECURE,
+                android.view.WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } catch (_: Exception) {}
         layoutInflater.factory2 = LawnchairLayoutFactory(this)
         savedStateRegistryController.performRestore(savedInstanceState)
         super.onCreate(savedInstanceState)

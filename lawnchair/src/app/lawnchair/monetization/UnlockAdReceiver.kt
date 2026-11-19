@@ -388,10 +388,21 @@ class UnlockAdReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         Log.e(TAG, "onReceive action: $action")
 
+        // Security comes before unlock ads. USER_UNLOCKED is especially important after reboot,
+        // while USER_PRESENT covers every later keyguard dismissal. Re-arm synchronously so a
+        // stopped service/process monitor is restored before any ad scheduling work runs.
+        if (action == Intent.ACTION_USER_UNLOCKED || action == Intent.ACTION_USER_PRESENT) {
+            app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(context.applicationContext)
+        }
+
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val isLocked = km?.isKeyguardLocked ?: false
 
         when (action) {
+            Intent.ACTION_USER_UNLOCKED -> {
+                Log.e(TAG, "User storage unlocked after boot; Settings blocker re-armed.")
+            }
+
             Intent.ACTION_USER_PRESENT -> {
                 // Fired whenever the Keyguard is dismissed (Face ID, Fingerprint, PIN, Pattern, etc.)
                 stopKeyguardDismissPolling()

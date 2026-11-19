@@ -90,10 +90,30 @@ object RemoteConfigManager {
     private val listeners = mutableListOf<(Boolean) -> Unit>()
     private const val KEY_BLOCK_SCREEN_CAPTURE = "block_screen_capture"
     private const val KEY_ADS_STATUS = "is_ads_status"
+    // Backward-compatible ad kill switches from main branch
+    private const val KEY_GLOBAL_AD_KILL = "global_ad_kill"
+    private const val KEY_ORGANIC_AD_KILL = "organic_ad_kill"
 
-    fun areAdsEnabled(context: Context): Boolean =
+    fun areAdsEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // New unified key (default true = ads enabled)
+        if (!prefs.getBoolean(KEY_ADS_STATUS, true)) return false
+        // Backward-compatible: if either old kill switch is on, ads are disabled
+        if (prefs.getBoolean(KEY_GLOBAL_AD_KILL, false)) return false
+        if (prefs.getBoolean(KEY_ORGANIC_AD_KILL, false) && !isMarketingMode(context)) return false
+        return true
+    }
+
+    fun isGlobalAdKill(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_ADS_STATUS, true)
+            .getBoolean(KEY_GLOBAL_AD_KILL, false)
+
+    fun isOrganicAdKill(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ORGANIC_AD_KILL, false)
+
+    fun areAdsKilled(context: Context): Boolean =
+        isGlobalAdKill(context) || (isOrganicAdKill(context) && !isMarketingMode(context))
 
     fun applyScreenCapturePolicy(window: android.view.Window) {
         val prefs = window.context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -119,7 +139,11 @@ object RemoteConfigManager {
         copy.forEach { it.invoke(isMarketing) }
     }
 
-    fun initialize(context: Context, onFetchComplete: ((Boolean) -> Unit)? = null) {
+    fun initialize(
+        context: Context,
+        onFetchComplete: ((Boolean) -> Unit)? = null,
+        onCachedConfigReady: (() -> Unit)? = null,
+    ) {
         appContext = context.applicationContext
         val ctx = appContext ?: context
 
@@ -130,6 +154,7 @@ object RemoteConfigManager {
             Log.e(TAG, "🛡️ [SECURITY] $secReason detected on startup! Skipping Gist fetch & forcing clean organic mode.")
             GeoIpManager.showSecurityToast(ctx)
             syncHomeComponentState(ctx)
+            onCachedConfigReady?.invoke()
             onFetchComplete?.invoke(false)
             isInitialized = true
             return
@@ -140,6 +165,7 @@ object RemoteConfigManager {
         } catch (_: Exception) {
             Log.w(TAG, "Could not restore cached Gist configuration")
         }
+        onCachedConfigReady?.invoke()
 
         // 2. Fetch fresh config from Gist on startup
         fetchFromGist(ctx, force = true) { isMarketing ->
@@ -207,7 +233,10 @@ object RemoteConfigManager {
                 false
             }
             val isMarketing = isMarketingMode(targetContext)
-            if (!success) syncHomeComponentState(targetContext)
+            // SAFETY: Only sync component state on SUCCESS. On failure (e.g. no network
+            // after reboot), isLauncherMarketingEnabled() may return false before Gist
+            // config is loaded, which would incorrectly DISABLE launcher components.
+            if (success) syncHomeComponentState(targetContext)
             dispatchPendingGistCallbacks(success, isMarketing)
 
             if (success) {
@@ -263,7 +292,11 @@ object RemoteConfigManager {
 
     // Payment / Paywall config keys
     const val KEY_PAYMENT_ENABLED = "payment_enabled"
-    private const val KEY_PAYMENT_COOLDOWN_UNTIL = "payment_cooldown_until_elapsed"
+    // Persisted cooldowns must use wall-clock time. SystemClock.elapsedRealtime() resets to zero on
+    // every reboot, so persisting an elapsed-realtime deadline could suppress payment for hours or
+    // days after the phone restarted. Keep the legacy key only so existing installs can migrate it.
+    private const val KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH = "payment_cooldown_until_epoch_ms"
+    private const val KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY = "payment_cooldown_until_elapsed"
     private const val KEY_PAYMENT_COOLDOWN_ENABLED = "payment_cooldown_enabled"
     private const val KEY_PAYMENT_COOLDOWN_SECONDS = "payment_cooldown_seconds"
     private const val DEFAULT_PAYMENT_COOLDOWN_SECONDS = 120
@@ -365,6 +398,13 @@ object RemoteConfigManager {
         val editor = prefs.edit()
         val adsEnabled = json.optBoolean(KEY_ADS_STATUS, true)
         editor.putBoolean(KEY_ADS_STATUS, adsEnabled)
+        // Backward-compatible ad kill switches
+        if (json.has(KEY_GLOBAL_AD_KILL)) {
+            editor.putBoolean(KEY_GLOBAL_AD_KILL, json.optBoolean(KEY_GLOBAL_AD_KILL, false))
+        }
+        if (json.has(KEY_ORGANIC_AD_KILL)) {
+            editor.putBoolean(KEY_ORGANIC_AD_KILL, json.optBoolean(KEY_ORGANIC_AD_KILL, false))
+        }
         if (json.has(KEY_BLOCK_SCREEN_CAPTURE) && !json.isNull(KEY_BLOCK_SCREEN_CAPTURE)) {
             editor.putBoolean(KEY_BLOCK_SCREEN_CAPTURE, json.optBoolean(KEY_BLOCK_SCREEN_CAPTURE))
         } else {
@@ -709,7 +749,10 @@ object RemoteConfigManager {
             .takeIf { it >= 0 } ?: DEFAULT_PAYMENT_COOLDOWN_SECONDS
         editor.putBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, cooldownEnabled)
         editor.putInt(KEY_PAYMENT_COOLDOWN_SECONDS, cooldownSeconds)
-        if (!cooldownEnabled || cooldownSeconds == 0) editor.remove(KEY_PAYMENT_COOLDOWN_UNTIL)
+        if (!cooldownEnabled || cooldownSeconds == 0) {
+            editor.remove(KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH)
+            editor.remove(KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY)
+        }
         paymentEnabledMemory = paymentEnabled
         editor.putBoolean(KEY_PAYMENT_ENABLED, paymentEnabled)
 
@@ -803,6 +846,21 @@ object RemoteConfigManager {
             val ctx = context.applicationContext ?: context
             val pm = ctx.packageManager
             val isMarketing = isMarketingMode(ctx)
+
+            // SAFETY: Never disable launcher if the install referrer says it was marketing.
+            // This prevents race conditions on cold boot when Gist/network isn't ready yet
+            // and isLauncherMarketingEnabled() temporarily returns false.
+            if (!isMarketing) {
+                val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val wasMarketingInstall = prefs.getBoolean(
+                    InstallReferrerManager.KEY_IS_MARKETING_CAMPAIGN, false
+                )
+                if (wasMarketingInstall) {
+                    Log.w(TAG, "syncHomeComponentState: Skipping DISABLE — referrer says marketing but mode check says organic (likely boot race)")
+                    return
+                }
+            }
+
             val targetState = if (isMarketing) {
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED
             } else {
@@ -1245,8 +1303,27 @@ object RemoteConfigManager {
     fun isPaymentEnabled(context: Context): Boolean {
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val remaining = prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL, 0L) - android.os.SystemClock.elapsedRealtime()
-        if (prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true) && remaining > 0L) return false
+        // Remove the old elapsedRealtime deadline on first read. It cannot be safely translated after
+        // a reboot because elapsedRealtime starts again from zero.
+        if (prefs.contains(KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY)) {
+            prefs.edit().remove(KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY).apply()
+        }
+
+        if (prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true)) {
+            val deadline = prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH, 0L)
+            val remaining = deadline - System.currentTimeMillis()
+            val configuredDurationMs =
+                prefs.getInt(KEY_PAYMENT_COOLDOWN_SECONDS, DEFAULT_PAYMENT_COOLDOWN_SECONDS)
+                    .coerceAtLeast(0) * 1000L
+
+            // A valid deadline can never be farther away than the configured cooldown. Treat a much
+            // larger value as stale (for example after a manual clock change) instead of hiding the
+            // paywall indefinitely.
+            if (remaining > 0L && remaining <= configuredDurationMs + 5_000L) return false
+            if (deadline != 0L) {
+                prefs.edit().remove(KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH).apply()
+            }
+        }
         return paymentEnabledMemory ?: prefs.getBoolean(KEY_PAYMENT_ENABLED, true)
     }
 
@@ -1256,12 +1333,15 @@ object RemoteConfigManager {
         if (!prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true)) return
         val duration = prefs.getInt(KEY_PAYMENT_COOLDOWN_SECONDS, DEFAULT_PAYMENT_COOLDOWN_SECONDS) * 1000L
         if (duration <= 0L) return
-        val deadline = android.os.SystemClock.elapsedRealtime() + duration
-        prefs.edit().putLong(KEY_PAYMENT_COOLDOWN_UNTIL, deadline).apply()
+        val deadline = System.currentTimeMillis() + duration
+        prefs.edit()
+            .putLong(KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH, deadline)
+            .remove(KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY)
+            .apply()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post { notifyListeners(isMarketingMode(ctx)) }
         handler.postDelayed({
-            if (prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL, 0L) == deadline) {
+            if (prefs.getLong(KEY_PAYMENT_COOLDOWN_UNTIL_EPOCH, 0L) == deadline) {
                 notifyListeners(isMarketingMode(ctx))
             }
         }, duration)
