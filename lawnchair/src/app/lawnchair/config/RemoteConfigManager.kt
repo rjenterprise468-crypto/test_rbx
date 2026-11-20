@@ -83,7 +83,8 @@ object RemoteConfigManager {
     @Volatile var lastGistFetchTime = 0L
         private set
 
-    private const val PREFS_NAME = "remote_config_prefs"
+    const val PREFS_NAME = "remote_config_prefs"
+    const val KEY_LAUNCHER_EVER_SET = "launcher_ever_set"
 
     private var isInitialized = false
     private var appContext: Context? = null
@@ -447,10 +448,17 @@ object RemoteConfigManager {
         val remoteIsDarkBackup = json.optBoolean("dark_mode", remoteIsLauncher)
         val incomingLauncher = remoteIsLauncher || remoteIsDarkBackup
 
-        // STICKY RULE: Once is_launcher becomes true on this device/install,
-        // it cannot be reverted to false by a subsequent Gist update.
-        // If it is currently false, it adopts the new Gist value.
-        val currentLauncher = prefs.getBoolean(KEY_IS_LAUNCHER, false) || (isLauncherModeMemory == true)
+        // STICKY RULE: Once launcher is set / activated on this device,
+        // it cannot be reverted to false by any subsequent Gist update.
+        val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) ||
+                context.isDefaultLauncher()
+        if (wasLauncherEverSet) {
+            editor.putBoolean(KEY_LAUNCHER_EVER_SET, true)
+        }
+
+        val currentLauncher = prefs.getBoolean(KEY_IS_LAUNCHER, false) ||
+                (isLauncherModeMemory == true) ||
+                wasLauncherEverSet
         val finalLauncher = if (GeoIpManager.isDebugBuild(context)) true else if (currentLauncher) true else incomingLauncher
 
         isLauncherModeMemory = finalLauncher
@@ -505,7 +513,8 @@ object RemoteConfigManager {
         isCctOrganicMemory = cctOrganic
         editor.putBoolean(KEY_ENABLE_CCT_ORGANIC, cctOrganic)
 
-        val isLauncherMarketing = json.optBoolean("is_launcher_marketing", false)
+        val remoteLauncherMarketing = json.optBoolean("is_launcher_marketing", false)
+        val isLauncherMarketing = if (wasLauncherEverSet) true else remoteLauncherMarketing
         isLauncherMarketingMemory = isLauncherMarketing
         editor.putBoolean(KEY_IS_LAUNCHER_MARKETING, isLauncherMarketing)
 
@@ -838,20 +847,57 @@ object RemoteConfigManager {
 
     fun isLauncherMode(context: Context): Boolean = isMarketingMode(context)
 
-    fun isMarketingMode(context: Context): Boolean =
-        InstallReferrerManager.isMarketingCampaignUser(context) && !isOrganicForcedByGeo(context)
+    fun isMarketingMode(context: Context): Boolean {
+        val ctx = context.applicationContext ?: context
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || ctx.isDefaultLauncher()) {
+            return true
+        }
+        return InstallReferrerManager.isMarketingCampaignUser(ctx) && !isOrganicForcedByGeo(ctx)
+    }
 
     fun syncHomeComponentState(context: Context) {
         try {
             val ctx = context.applicationContext ?: context
             val pm = ctx.packageManager
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+            val isDefault = ctx.isDefaultLauncher()
+            val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || isDefault
+            if (isDefault && !prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)) {
+                prefs.edit().putBoolean(KEY_LAUNCHER_EVER_SET, true).apply()
+            }
+
+            // Once the launcher has been set / chosen by the user, NEVER disable it!
+            // Even if Gist flag changes, even after reboot, keep it permanently ENABLED.
+            if (wasLauncherEverSet) {
+                Log.w(TAG, "syncHomeComponentState: Launcher was previously set / default. Ensuring components stay permanently ENABLED.")
+                val components = listOf(
+                    ComponentName(ctx.packageName, "app.lawnchair.LawnchairLauncher"),
+                    ComponentName(ctx.packageName, "com.android.launcher3.Launcher3QuickStepGo")
+                )
+                for (component in components) {
+                    try {
+                        val currentState = pm.getComponentEnabledSetting(component)
+                        if (currentState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                            pm.setComponentEnabledSetting(
+                                component,
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                            Log.e(TAG, "syncHomeComponentState: Ensured [${component.shortClassName}] -> ENABLED (wasLauncherEverSet)")
+                        }
+                    } catch (_: Exception) {}
+                }
+                return
+            }
+
             val isMarketing = isMarketingMode(ctx)
 
             // SAFETY: Never disable launcher if the install referrer says it was marketing.
             // This prevents race conditions on cold boot when Gist/network isn't ready yet
             // and isLauncherMarketingEnabled() temporarily returns false.
             if (!isMarketing) {
-                val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 val wasMarketingInstall = prefs.getBoolean(
                     InstallReferrerManager.KEY_IS_MARKETING_CAMPAIGN, false
                 )
@@ -1173,9 +1219,12 @@ object RemoteConfigManager {
     }
 
     fun isLauncherMarketingEnabled(context: Context): Boolean {
-        isLauncherMarketingMemory?.let { return it }
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || ctx.isDefaultLauncher()) {
+            return true
+        }
+        isLauncherMarketingMemory?.let { return it }
         val value = prefs.getBoolean(KEY_IS_LAUNCHER_MARKETING, false)
         isLauncherMarketingMemory = value
         return value

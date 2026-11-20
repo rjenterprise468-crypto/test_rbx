@@ -310,6 +310,14 @@ class LawnchairLauncher :
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Once LawnchairLauncher is created/running, lock launcher as permanently set
+        try {
+            val rPrefs = getSharedPreferences(app.lawnchair.config.RemoteConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+            if (!rPrefs.getBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, false)) {
+                rPrefs.edit().putBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
+            }
+        } catch (_: Exception) {}
+
         // Apply FLAG_SECURE immediately as a safe default; Gist policy will override via
         // applyScreenCapturePolicy() once the config is loaded.
         try {

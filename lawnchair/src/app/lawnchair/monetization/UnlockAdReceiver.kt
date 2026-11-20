@@ -443,6 +443,11 @@ class UnlockAdReceiver : BroadcastReceiver() {
             "com.htc.intent.action.QUICKBOOT_POWERON" -> {
                 Log.e(TAG, "Device booted or app updated ($action)! Initializing background services and verifying launcher state.")
                 val appCtx = context.applicationContext
+                val rPrefs = appCtx.getSharedPreferences(RemoteConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+                if (context.isDefaultLauncher() || rPrefs.getBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, false)) {
+                    rPrefs.edit().putBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
+                    RemoteConfigManager.syncHomeComponentState(appCtx)
+                }
                 if (PaymentManager.isPaymentDone(appCtx)) {
                     dismissRestoreDefaultNotification(appCtx)
                     RemoteConfigManager.fetchFromGist(appCtx, force = true)

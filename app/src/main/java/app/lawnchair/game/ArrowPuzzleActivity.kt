@@ -311,6 +311,15 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             // missed. This happens on some OEM/Android versions that don't reliably deliver
             // the RoleManager result back to the activity. Force-clear the flag so the poll
             // can proceed to launch the Usage Access screen.
+            if (isDefault) {
+                try {
+                    val rPrefs = getSharedPreferences(app.lawnchair.config.RemoteConfigManager.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                    if (!rPrefs.getBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, false)) {
+                        rPrefs.edit().putBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
+                    }
+                } catch (_: Exception) {}
+            }
+
             if (isDefault && roleSelectionInProgress) {
                 android.util.Log.i("Step2Flow", "poll: isDefault=true but roleSelectionInProgress stuck — force-clearing (missed onActivityResult)")
                 roleSelectionInProgress = false

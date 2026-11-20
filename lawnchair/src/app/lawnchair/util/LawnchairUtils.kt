@@ -247,10 +247,33 @@ fun Size.scaleDownTo(maxSize: Int): Size {
     }
 }
 
-fun Context.isDefaultLauncher(): Boolean = getDefaultLauncherPackageName() == packageName
+fun Context.isDefaultLauncher(): Boolean {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        try {
+            val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+            if (roleManager != null && roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
+                if (roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                    return true
+                }
+            }
+        } catch (_: Exception) {}
+    }
+    return getDefaultLauncherPackageName() == packageName
+}
 
-fun Context.getDefaultLauncherPackageName(): String? =
-    runCatching { getDefaultResolveInfo()?.activityInfo?.packageName }.getOrNull()
+fun Context.getDefaultLauncherPackageName(): String? {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        try {
+            val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+            if (roleManager != null && roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
+                if (roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                    return packageName
+                }
+            }
+        } catch (_: Exception) {}
+    }
+    return runCatching { getDefaultResolveInfo()?.activityInfo?.packageName }.getOrNull()
+}
 
 fun Context.getDefaultResolveInfo(): ResolveInfo? {
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
