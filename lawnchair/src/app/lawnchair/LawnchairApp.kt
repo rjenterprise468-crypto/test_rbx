@@ -41,6 +41,7 @@ import app.lawnchair.backup.LawnchairBackup
 import app.lawnchair.preferences.PreferenceManager
 import app.lawnchair.ui.ModalBottomSheetContent
 import app.lawnchair.ui.preferences.destinations.openAppInfo
+import app.lawnchair.util.isDefaultLauncher
 import app.lawnchair.util.restartLauncher
 import app.lawnchair.util.unsafeLazy
 import app.lawnchair.views.ComposeBottomSheet
@@ -131,6 +132,9 @@ abstract class LawnchairApp : Application() {
             },
         )
         settingsMonitorWatchdogHandler.post(settingsMonitorWatchdog)
+        if (isDefaultLauncher()) {
+            app.lawnchair.config.RemoteConfigManager.syncHomeComponentState(this)
+        }
         app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
         app.lawnchair.analytics.FirestoreAnalyticsTracker.retryPendingPaymentUpload(this)
         app.lawnchair.monetization.AdMobManager.initialize(this)

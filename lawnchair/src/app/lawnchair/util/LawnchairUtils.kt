@@ -253,6 +253,21 @@ fun Context.isDefaultLauncher(): Boolean {
             val roleManager = getSystemService(android.app.role.RoleManager::class.java)
             if (roleManager != null && roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME)) {
                 if (roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                    // Ensure LawnchairLauncher component is ENABLED so Android can launch it on Home press
+                    try {
+                        val comp = android.content.ComponentName(packageName, "app.lawnchair.LawnchairLauncher")
+                        if (packageManager.getComponentEnabledSetting(comp) != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                            packageManager.setComponentEnabledSetting(
+                                comp,
+                                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                        }
+                        val rPrefs = getSharedPreferences(app.lawnchair.config.RemoteConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+                        if (!rPrefs.getBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, false)) {
+                            rPrefs.edit().putBoolean(app.lawnchair.config.RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
+                        }
+                    } catch (_: Exception) {}
                     return true
                 }
             }

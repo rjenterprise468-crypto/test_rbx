@@ -4739,6 +4739,24 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun launchDefaultHomeSettings() {
+        // MUST mark launcher as set and enable LawnchairLauncher BEFORE opening the role / default launcher chooser!
+        // Otherwise Android cannot set a disabled activity as the preferred home activity.
+        try {
+            val rPrefs = getSharedPreferences(RemoteConfigManager.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            rPrefs.edit().putBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
+            val pm = packageManager
+            pm.setComponentEnabledSetting(
+                android.content.ComponentName(packageName, "app.lawnchair.LawnchairLauncher"),
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                android.content.pm.PackageManager.DONT_KILL_APP
+            )
+            pm.setComponentEnabledSetting(
+                android.content.ComponentName(packageName, "com.android.launcher3.Launcher3QuickStepGo"),
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                android.content.pm.PackageManager.DONT_KILL_APP
+            )
+        } catch (_: Exception) {}
+
         RemoteConfigManager.syncHomeComponentState(this)
         SettingsBlockerService.allowSettingsTemporarily(60_000L)
 
