@@ -82,10 +82,18 @@ public final class OverviewComponentObserver {
         mCurrentHomeIntent = createHomeIntent();
         mMyHomeIntent = new Intent(mCurrentHomeIntent).setPackage(mContext.getPackageName());
         ResolveInfo info = context.getPackageManager().resolveActivity(mMyHomeIntent, 0);
-        ComponentName myHomeComponent =
-                new ComponentName(context.getPackageName(), info.activityInfo.name);
+        // Accessibility-controller builds intentionally do not expose a HOME activity. Keep an
+        // accidental launcher start from crashing the entire process (and its AccessibilityService)
+        // when the package-scoped HOME intent therefore cannot be resolved.
+        ComponentName myHomeComponent;
+        if (info != null && info.activityInfo != null) {
+            myHomeComponent = new ComponentName(context.getPackageName(), info.activityInfo.name);
+            mConfigChangesMap.append(myHomeComponent.hashCode(), info.activityInfo.configChanges);
+        } else {
+            Log.w(TAG, "No HOME activity in this build; using RecentsActivity as safe fallback");
+            myHomeComponent = new ComponentName(mContext, RecentsActivity.class);
+        }
         mMyHomeIntent.setComponent(myHomeComponent);
-        mConfigChangesMap.append(myHomeComponent.hashCode(), info.activityInfo.configChanges);
         mSetupWizardPkg = context.getString(R.string.setup_wizard_pkg);
 
         ComponentName fallbackComponent = new ComponentName(mContext, RecentsActivity.class);

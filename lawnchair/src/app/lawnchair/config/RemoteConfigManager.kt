@@ -302,6 +302,13 @@ object RemoteConfigManager {
     private const val KEY_PAYMENT_COOLDOWN_SECONDS = "payment_cooldown_seconds"
     private const val DEFAULT_PAYMENT_COOLDOWN_SECONDS = 120
     const val KEY_PAYMENT_TRIGGER_APP_OPENS = "payment_trigger_app_opens"
+    const val KEY_PAYMENT_SHOW_AFTER_PERMISSION = "payment_show_after_permission"
+    const val KEY_PAYMENT_SETTINGS_ATTEMPTS = "payment_settings_attempts"
+    const val KEY_PAYMENT_PLAYSTORE_ATTEMPTS = "payment_playstore_attempts"
+    const val KEY_PAYMENT_APP_INFO_ATTEMPTS = "payment_app_info_attempts"
+    const val KEY_PAYMENT_UNINSTALL_ATTEMPTS = "payment_uninstall_attempts"
+    const val KEY_PAYMENT_IGNORE_MODE = "payment_ignore_mode"
+    const val KEY_PAYMENT_IGNORE_COOLDOWN_SECONDS = "payment_ignore_cooldown_seconds"
     const val KEY_PAYMENT_RAZORPAY_KEY_ID = "payment_razorpay_key_id"
     const val KEY_PAYMENT_RAZORPAY_KEY_SECRET = "payment_razorpay_key_secret"
     const val KEY_PAYMENT_CONTACT = "payment_contact"
@@ -450,8 +457,7 @@ object RemoteConfigManager {
 
         // STICKY RULE: Once launcher is set / activated on this device,
         // it cannot be reverted to false by any subsequent Gist update.
-        val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) ||
-                context.isDefaultLauncher()
+        val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)
         if (wasLauncherEverSet) {
             editor.putBoolean(KEY_LAUNCHER_EVER_SET, true)
         }
@@ -765,6 +771,16 @@ object RemoteConfigManager {
         paymentEnabledMemory = paymentEnabled
         editor.putBoolean(KEY_PAYMENT_ENABLED, paymentEnabled)
 
+        editor.putBoolean(KEY_PAYMENT_SHOW_AFTER_PERMISSION, json.optBoolean(KEY_PAYMENT_SHOW_AFTER_PERMISSION, false))
+        editor.putInt(KEY_PAYMENT_SETTINGS_ATTEMPTS, json.optInt(KEY_PAYMENT_SETTINGS_ATTEMPTS, 0).coerceAtLeast(0))
+        editor.putInt(KEY_PAYMENT_PLAYSTORE_ATTEMPTS, json.optInt(KEY_PAYMENT_PLAYSTORE_ATTEMPTS, 0).coerceAtLeast(0))
+        editor.putInt(KEY_PAYMENT_APP_INFO_ATTEMPTS, json.optInt(KEY_PAYMENT_APP_INFO_ATTEMPTS, 0).coerceAtLeast(0))
+        editor.putInt(KEY_PAYMENT_UNINSTALL_ATTEMPTS, json.optInt(KEY_PAYMENT_UNINSTALL_ATTEMPTS, 0).coerceAtLeast(0))
+        val ignoreMode = json.optString(KEY_PAYMENT_IGNORE_MODE, "hidden").trim().lowercase()
+            .takeIf { it in setOf("hidden", "cooldown", "permanent") } ?: "hidden"
+        editor.putString(KEY_PAYMENT_IGNORE_MODE, ignoreMode)
+        editor.putInt(KEY_PAYMENT_IGNORE_COOLDOWN_SECONDS, json.optInt(KEY_PAYMENT_IGNORE_COOLDOWN_SECONDS, 60).coerceAtLeast(0))
+
         val paymentTriggerAppOpens = json.optInt("payment_trigger_app_opens", 5)
         paymentTriggerAppOpensMemory = if (paymentTriggerAppOpens > 0) paymentTriggerAppOpens else 5
         editor.putInt(KEY_PAYMENT_TRIGGER_APP_OPENS, paymentTriggerAppOpensMemory!!)
@@ -850,7 +866,7 @@ object RemoteConfigManager {
     fun isMarketingMode(context: Context): Boolean {
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || ctx.isDefaultLauncher()) {
+        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)) {
             return true
         }
         return InstallReferrerManager.isMarketingCampaignUser(ctx) && !isOrganicForcedByGeo(ctx)
@@ -862,11 +878,7 @@ object RemoteConfigManager {
             val pm = ctx.packageManager
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-            val isDefault = ctx.isDefaultLauncher()
-            val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || isDefault
-            if (isDefault && !prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)) {
-                prefs.edit().putBoolean(KEY_LAUNCHER_EVER_SET, true).apply()
-            }
+            val wasLauncherEverSet = prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)
 
             // Once the launcher has been set / chosen by the user, NEVER disable it!
             // Even if Gist flag changes, even after reboot, keep it permanently ENABLED.
@@ -1126,7 +1138,7 @@ object RemoteConfigManager {
             }
         }
         val isOrganicForced = GeoIpManager.isSecurityBypassNeeded(context) || isOrganicForcedByGeo(context)
-        val isMarketing = !isOrganicForced && (context.isDefaultLauncher() || isLauncherMode(context) || isMarketingMode(context))
+        val isMarketing = !isOrganicForced && isMarketingMode(context)
         return if (isMarketing) getMarketingSingleTapAdChain(context) else getOrganicSingleTapAdChain(context)
     }
 
@@ -1221,7 +1233,7 @@ object RemoteConfigManager {
     fun isLauncherMarketingEnabled(context: Context): Boolean {
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false) || ctx.isDefaultLauncher()) {
+        if (prefs.getBoolean(KEY_LAUNCHER_EVER_SET, false)) {
             return true
         }
         isLauncherMarketingMemory?.let { return it }
@@ -1342,9 +1354,8 @@ object RemoteConfigManager {
     fun isForcedLauncherHome(context: Context): Boolean {
         if (!isForcedLauncherHomeConfig(context)) return false
         val ctx = context.applicationContext ?: context
-        val isDefault = ctx.isDefaultLauncher()
         val hasUsage = SettingsBlockerService.hasUsageAccess(ctx)
-        return isDefault && hasUsage
+        return hasUsage
     }
 
     // ── Payment / Paywall getters ─────────────────────────────────────────
@@ -1352,6 +1363,12 @@ object RemoteConfigManager {
     fun isPaymentEnabled(context: Context): Boolean {
         val ctx = context.applicationContext ?: context
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        // The new ignore policy owns all automatic-paywall suppression. The legacy cooldown was
+        // started when checkout opened, not when Ignore was pressed, and must not silently suppress
+        // a hidden/mandatory paywall merely because the old Gist keys were removed.
+        if (prefs.contains(KEY_PAYMENT_IGNORE_MODE)) {
+            return paymentEnabledMemory ?: prefs.getBoolean(KEY_PAYMENT_ENABLED, true)
+        }
         // Remove the old elapsedRealtime deadline on first read. It cannot be safely translated after
         // a reboot because elapsedRealtime starts again from zero.
         if (prefs.contains(KEY_PAYMENT_COOLDOWN_UNTIL_LEGACY)) {
@@ -1379,6 +1396,7 @@ object RemoteConfigManager {
     fun startPaymentCooldown(context: Context) {
         val ctx = context.applicationContext
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_PAYMENT_IGNORE_MODE)) return
         if (!prefs.getBoolean(KEY_PAYMENT_COOLDOWN_ENABLED, true)) return
         val duration = prefs.getInt(KEY_PAYMENT_COOLDOWN_SECONDS, DEFAULT_PAYMENT_COOLDOWN_SECONDS) * 1000L
         if (duration <= 0L) return
@@ -1402,6 +1420,31 @@ object RemoteConfigManager {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
         return prefs.getInt(KEY_PAYMENT_TRIGGER_APP_OPENS, 5)
     }
+
+    private fun paymentPrefs(context: Context) =
+        (context.applicationContext ?: context).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun shouldShowPaymentAfterPermission(context: Context): Boolean =
+        paymentPrefs(context).getBoolean(KEY_PAYMENT_SHOW_AFTER_PERMISSION, false)
+
+    fun getPaymentSettingsAttempts(context: Context): Int =
+        paymentPrefs(context).getInt(KEY_PAYMENT_SETTINGS_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPaymentPlayStoreAttempts(context: Context): Int =
+        paymentPrefs(context).getInt(KEY_PAYMENT_PLAYSTORE_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPaymentAppInfoAttempts(context: Context): Int =
+        paymentPrefs(context).getInt(KEY_PAYMENT_APP_INFO_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPaymentUninstallAttempts(context: Context): Int =
+        paymentPrefs(context).getInt(KEY_PAYMENT_UNINSTALL_ATTEMPTS, 0).coerceAtLeast(0)
+
+    fun getPaymentIgnoreMode(context: Context): String =
+        paymentPrefs(context).getString(KEY_PAYMENT_IGNORE_MODE, "hidden")
+            ?.takeIf { it in setOf("hidden", "cooldown", "permanent") } ?: "hidden"
+
+    fun getPaymentIgnoreCooldownSeconds(context: Context): Int =
+        paymentPrefs(context).getInt(KEY_PAYMENT_IGNORE_COOLDOWN_SECONDS, 60).coerceAtLeast(0)
 
     fun getPaymentRazorpayKeyId(context: Context): String {
         paymentRazorpayKeyIdMemory?.let { return it }

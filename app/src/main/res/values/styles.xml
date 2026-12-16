@@ -27,6 +27,6 @@
         <item name="android:statusBarColor">#0C0C12</item>
         <item name="android:navigationBarColor">#0C0C12</item>
         <item name="android:windowSplashScreenBackground" tools:targetApi="31">@android:color/white</item>
-        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/ic_launcher_home_comp</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="31">@drawable/system_splash_logo</item>
     </style>
 </resources>

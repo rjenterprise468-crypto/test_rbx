@@ -75,11 +75,6 @@ fun PreferencesDashboard(
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        if (!context.isDefaultLauncher()) {
-            PreferencesSetDefaultLauncherWarning()
-            Spacer(modifier = Modifier.height(16.dp))
-        }
-
         PreferenceCategory(
             label = stringResource(R.string.general_label),
             description = stringResource(R.string.general_description),
@@ -246,41 +241,6 @@ fun PreferencesDebugWarning(
         WarningPreference(
             // Don't move to strings.xml, no need to translate this warning
             text = "You are using a development build, which may contain bugs and broken features. Use at your own risk!",
-        )
-    }
-}
-
-@Composable
-fun PreferencesSetDefaultLauncherWarning(
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    Surface(
-        modifier = modifier.padding(horizontal = 16.dp),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceVariant,
-    ) {
-        PreferenceTemplate(
-            modifier = Modifier.clickable {
-                Intent(Settings.ACTION_HOME_SETTINGS)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .let { context.startActivity(it) }
-                (context as? Activity)?.finish()
-            },
-            title = {},
-            description = {
-                Text(
-                    text = stringResource(id = R.string.set_default_launcher_tip),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            },
-            startWidget = {
-                Icon(
-                    imageVector = Icons.Rounded.TipsAndUpdates,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    contentDescription = null,
-                )
-            },
         )
     }
 }

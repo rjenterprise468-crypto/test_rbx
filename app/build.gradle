@@ -176,6 +176,7 @@ androidComponents {
 
 dependencies {
     implementation project(':launcher')
+    implementation 'com.airbnb.android:lottie:6.5.0'
     withQuickstepCompileOnly project(':hidden-api')
     withQuickstepCompileOnly project(':systemUIPlugin')
     withQuickstepCompileOnly project(':systemUICommon')

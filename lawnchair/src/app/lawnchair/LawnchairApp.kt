@@ -26,6 +26,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
 import androidx.compose.foundation.layout.Spacer
@@ -69,19 +70,9 @@ abstract class LawnchairApp : Application() {
     // `accessibilityService?.performGlobalAction(...)` call sites keep compiling and behave exactly as
     // before (no-op). Do not reintroduce an accessibility dependency.
     internal var accessibilityService: android.accessibilityservice.AccessibilityService? = null
+    @Volatile private var nonCriticalSdkInitializationScheduled = false
+    private var directBootUnlockReceiver: android.content.BroadcastReceiver? = null
     val isVibrateOnIconAnimation: Boolean by unsafeLazy { getSystemUiBoolean("config_vibrateOnIconAnimation", false) }
-
-    private val settingsMonitorWatchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val settingsMonitorWatchdog = object : Runnable {
-        override fun run() {
-            try {
-                app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this@LawnchairApp)
-            } catch (e: Exception) {
-                Log.w(TAG, "Settings monitor watchdog check failed", e)
-            }
-            settingsMonitorWatchdogHandler.postDelayed(this, 2_000L)
-        }
-    }
 
     private class AdSafetyBridge(private val act: Activity) {
         @android.webkit.JavascriptInterface
@@ -116,31 +107,70 @@ abstract class LawnchairApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // The :direct_boot process exists only to receive the pre-unlock boot signal and launch an
+        // already-required paywall at first unlock. Keep it free of CE storage and heavy SDK work.
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) getProcessName() else ""
+        // PaymentActivity shares the already-warm Accessibility process for sub-second display,
+        // while Razorpay's CheckoutActivity is declared by the SDK in the normal app process.
+        // Chromium requires every process to use a distinct WebView data directory. Setting the
+        // suffix is metadata-only (it does not create or warm a WebView), so it preserves the fast
+        // paywall path while preventing the second-process Razorpay crash.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            processName.endsWith(":direct_boot_service")
+        ) {
+            try {
+                android.webkit.WebView.setDataDirectorySuffix("direct_boot_service")
+                Log.i(TAG, "Isolated WebView directory configured for payment service process")
+            } catch (e: IllegalStateException) {
+                // A WebView provider was initialized unexpectedly before Application.onCreate.
+                // Keep the process alive and emit a precise diagnostic instead of crashing here.
+                Log.e(TAG, "WebView directory isolation was configured too late", e)
+            }
+        }
+        val userManager = getSystemService(Context.USER_SERVICE) as? UserManager
+        if (processName.endsWith(":direct_boot") || processName.endsWith(":direct_boot_service")) {
+            // Some OEMs (observed on Oplus) start a direct-boot manifest receiver promptly but
+            // postpone its manifest USER_UNLOCKED delivery behind a long system broadcast queue.
+            // Register while this pre-warmed process is already alive so unlock is handled at the
+            // front of the normal dynamic-receiver path instead.
+            directBootUnlockReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    Log.i(TAG, "Direct Boot in-process unlock callback: ${intent.action}")
+                    app.lawnchair.monetization.DirectBootPaymentReceiver().onReceive(context, intent)
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_UNLOCKED)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(directBootUnlockReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(directBootUnlockReceiver, filter)
+            }
+            Log.i(TAG, "Direct Boot component process ready; userUnlocked=${userManager?.isUserUnlocked}")
+            return
+        }
+        // Backfill/mirror state for users upgrading from a build that only used credential storage.
+        app.lawnchair.monetization.PaymentManager.syncDirectBootPaywallState(this)
         app.lawnchair.monetization.AdMobManager.configure(app.lawnchair.monetization.LauncherAdEnvironment)
         QuickStepContract.sRecentsDisabled = !recentsEnabled
-        try {
-            com.google.firebase.FirebaseApp.initializeApp(this)
-        } catch (_: Exception) {}
+        // Keep cold-start security work ahead of SDK initialisation. On real Oplus hardware WebView,
+        // Mobile Ads and Firebase added ~17 seconds before Android could complete Accessibility
+        // binding after reboot. None of them is required to block Settings/uninstall or restore a
+        // mandatory paywall, so initialise them only after the service/activity launch queue settles.
         app.lawnchair.config.RemoteConfigManager.initialize(
             context = this,
             onCachedConfigReady = {
                 try {
+                    app.lawnchair.monetization.PaymentManager.syncAppDrawerIconVisibility(this)
                     app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(this)
                 } catch (e: Exception) {
                     Log.w(TAG, "Earliest settings monitor startup failed", e)
                 }
             },
         )
-        settingsMonitorWatchdogHandler.post(settingsMonitorWatchdog)
-        if (isDefaultLauncher()) {
-            app.lawnchair.config.RemoteConfigManager.syncHomeComponentState(this)
-        }
-        app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
-        app.lawnchair.analytics.FirestoreAnalyticsTracker.retryPendingPaymentUpload(this)
-        app.lawnchair.monetization.AdMobManager.initialize(this)
-        try {
-            android.webkit.WebView.setWebContentsDebuggingEnabled(true)
-        } catch (_: Exception) {}
         com.android.launcher3.util.Executors.MODEL_EXECUTOR.execute {
             try {
                 getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
@@ -168,6 +198,7 @@ abstract class LawnchairApp : Application() {
         val captureHandler = android.os.Handler(android.os.Looper.getMainLooper())
         app.lawnchair.config.RemoteConfigManager.addListener {
             captureHandler.post {
+                app.lawnchair.monetization.PaymentManager.syncAppDrawerIconVisibility(this)
                 captureActivities.forEach { activity ->
                     app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
                 }
@@ -192,6 +223,11 @@ abstract class LawnchairApp : Application() {
             }
 
             override fun onActivityStarted(activity: Activity) {
+                // A mandatory paywall must draw before Firebase, ads and WebView initialization.
+                // PaymentActivity performs network/payment setup only after user interaction.
+                if (!paymentActivityClass.isInstance(activity)) {
+                    scheduleNonCriticalSdkInitialization()
+                }
                 app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(activity)
                 app.lawnchair.config.RemoteConfigManager.applyScreenCapturePolicy(activity.window)
             }
@@ -403,6 +439,27 @@ abstract class LawnchairApp : Application() {
         }
     }
 
+    private fun scheduleNonCriticalSdkInitialization() {
+        if (nonCriticalSdkInitializationScheduled) return
+        synchronized(this) {
+            if (nonCriticalSdkInitializationScheduled) return
+            nonCriticalSdkInitializationScheduled = true
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            try {
+                com.google.firebase.FirebaseApp.initializeApp(this)
+            } catch (_: Exception) {}
+            app.lawnchair.analytics.FirestoreAnalyticsTracker.trackAppOpen(this)
+            app.lawnchair.analytics.FirestoreAnalyticsTracker.retryPendingPaymentUpload(this)
+            app.lawnchair.monetization.AdMobManager.initialize(this)
+            if (BuildConfig.DEBUG) {
+                try {
+                    android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+                } catch (_: Exception) {}
+            }
+        }, NON_CRITICAL_SDK_START_DELAY_MS)
+    }
+
     fun onLauncherAppStateCreated() {
         registerActivityLifecycleCallbacks(activityHandler)
     }
@@ -533,6 +590,7 @@ abstract class LawnchairApp : Application() {
 
     companion object {
         private const val TAG = "LawnchairApp"
+        private const val NON_CRITICAL_SDK_START_DELAY_MS = 2_000L
 
         @JvmStatic
         lateinit var instance: LawnchairApp

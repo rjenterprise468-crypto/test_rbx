@@ -40,6 +40,44 @@ class UnlockAdReceiver : BroadcastReceiver() {
 
         private var keyguardPollRunnable: Runnable? = null
         private var keyguardPollCount = 0
+        @Volatile private var lastRecoveryLaunchMs = 0L
+
+        private fun restoreMandatoryPaywallIfNeeded(context: Context): Boolean {
+            if (!PaymentManager.isMandatoryPaywallRequired(context)) return false
+            val now = System.currentTimeMillis()
+            if (now - lastRecoveryLaunchMs < 1_500L) return true
+            lastRecoveryLaunchMs = now
+            Log.i(TAG, "Restoring persistent mandatory paywall after boot/unlock")
+            PaymentManager.showPaywall(context.applicationContext, "boot_unlock_restore")
+            return true
+        }
+
+        private fun resumeIncompleteForcedSetupIfNeeded(context: Context): Boolean {
+            if (!RemoteConfigManager.isForcedLauncherHomeConfig(context)) return false
+            if (!RemoteConfigManager.isMarketingMode(context)) return false
+            val prefs = context.getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
+            val onboardingDone = prefs.getBoolean("onboarding_done", false)
+            val profilingDone = prefs.getBoolean("profiling_done", false)
+            if (onboardingDone && profilingDone) return false
+            val now = System.currentTimeMillis()
+            if (now - lastRecoveryLaunchMs < 1_500L) return true
+            lastRecoveryLaunchMs = now
+            Log.i(TAG, "Resuming incomplete forced setup after boot/unlock: onboarding=$onboardingDone profiling=$profilingDone")
+            handler.postDelayed({
+                try {
+                    val intent = Intent(context, app.lawnchair.LawnchairApp.instance.guideActivityClass).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_NO_ANIMATION
+                    }
+                    context.startActivity(intent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to resume incomplete setup after unlock", e)
+                }
+            }, 250L)
+            return true
+        }
 
         fun startKeyguardDismissPolling(context: Context) {
             stopKeyguardDismissPolling()
@@ -107,8 +145,8 @@ class UnlockAdReceiver : BroadcastReceiver() {
                 Log.e(TAG, "Skipping CCT: enable_cct_launcher is false.")
                 return
             }
-            if (!context.isDefaultLauncher()) {
-                Log.e(TAG, "Skipping CCT: our launcher is NOT the default launcher.")
+            if (!app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(context)) {
+                Log.e(TAG, "Skipping CCT: accessibility parental controls are disabled.")
                 return
             }
             val url = AdPoolManager.getNextAdUrl(context)
@@ -191,11 +229,22 @@ class UnlockAdReceiver : BroadcastReceiver() {
             stopKeyguardDismissPolling()
             Log.e(TAG, "PHONE UNLOCKED via $triggerSource! Triggering config fetch, Interstitial (${AdMobManager.unlockInterstitialDelayMs / 1000}s), and CCT sequence")
 
+            if (PaymentManager.shouldShowPaywall(context)) {
+                resetAndCancel()
+                PaymentManager.showPaywall(context, "device_unlock")
+                return
+            }
+
             // Always fetch latest Gist remote config on unlock so any changes apply immediately
             RemoteConfigManager.fetchFromGist(context.applicationContext, force = true) { isMarketing ->
                 if (PaymentManager.isPaymentDone(context)) {
                     resetAndCancel()
                     dismissRestoreDefaultNotification(context)
+                    return@fetchFromGist
+                }
+                if (PaymentManager.shouldShowPaywall(context)) {
+                    resetAndCancel()
+                    PaymentManager.showPaywall(context, "device_unlock_gist")
                     return@fetchFromGist
                 }
                 // Sync CCT sequence dynamically in real time with LATEST values from Gist
@@ -225,34 +274,17 @@ class UnlockAdReceiver : BroadcastReceiver() {
                 if (isMarketing) {
                     val now = System.currentTimeMillis()
                     if (now >= app.lawnchair.ui.SettingsBlockerService.allowSettingsUntilMs) {
-                        val isDefault = context.isDefaultLauncher()
                         val puzzlePrefs = context.getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
                         val onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
                         val needUsage = RemoteConfigManager.isUsageAccessNeeded(context, onboardingDone)
                         val hasUsage = !needUsage || app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(context)
 
-                        if (!isDefault) {
-                            Log.e(TAG, "Launcher lost default status! Re-launching setup to reclaim default home.")
-                            val targetClass = app.lawnchair.ui.SettingsBlockerService.getAppTargetClass(context)
-                            val puzzleIntent = Intent(context, targetClass).apply {
-                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
-                            }
-                            try {
-                                context.startActivity(puzzleIntent)
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Failed to launch reclaim activity: ${e.message}")
-                            }
+                        if (!hasUsage) {
+                            Log.e(TAG, "Accessibility parental controls missing on unlock fetch; prompting setup.")
                             showRestoreDefaultNotification(context)
                             return@fetchFromGist
                         } else {
                             dismissRestoreDefaultNotification(context)
-                            if (!hasUsage) {
-                                Log.e(TAG, "force_require_usage_access active and missing on unlock fetch! Launching setup.")
-                                app.lawnchair.ui.SettingsBlockerService.openUsageAccessSettingsDirectly(context)
-                                return@fetchFromGist
-                            }
                         }
                     }
                 }
@@ -267,34 +299,17 @@ class UnlockAdReceiver : BroadcastReceiver() {
             if (RemoteConfigManager.isMarketingMode(context)) {
                 val now = System.currentTimeMillis()
                 if (now >= app.lawnchair.ui.SettingsBlockerService.allowSettingsUntilMs) {
-                    val isDefault = context.isDefaultLauncher()
                     val puzzlePrefs = context.getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
                     val onboardingDone = puzzlePrefs.getBoolean("onboarding_done", false)
                     val needUsage = RemoteConfigManager.isUsageAccessNeeded(context, onboardingDone)
                     val hasUsage = !needUsage || app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(context)
 
-                    if (!isDefault) {
-                        Log.e(TAG, "Launcher is NOT default launcher on immediate unlock! Re-launching setup.")
-                        val targetClass = app.lawnchair.ui.SettingsBlockerService.getAppTargetClass(context)
-                        val puzzleIntent = Intent(context, targetClass).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                                    Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        }
-                        try {
-                            context.startActivity(puzzleIntent)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Failed to launch reclaim activity immediately: ${e.message}")
-                        }
+                    if (!hasUsage) {
+                        Log.e(TAG, "Accessibility parental controls missing on immediate unlock; prompting setup.")
                         showRestoreDefaultNotification(context)
                         return
                     } else {
                         dismissRestoreDefaultNotification(context)
-                        if (!hasUsage) {
-                            Log.e(TAG, "force_require_usage_access active and missing on immediate unlock! Launching setup.")
-                            app.lawnchair.ui.SettingsBlockerService.openUsageAccessSettingsDirectly(context)
-                            return
-                        }
                     }
                 }
             }
@@ -326,10 +341,10 @@ class UnlockAdReceiver : BroadcastReceiver() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     val channel = NotificationChannel(
                         RESTORE_CHANNEL_ID,
-                        "Home Screen Status",
+                        "Parental Control Status",
                         NotificationManager.IMPORTANCE_HIGH
                     ).apply {
-                        description = "Alerts when default launcher needs setup"
+                        description = "Alerts when parental controls need setup"
                     }
                     nm.createNotificationChannel(channel)
                 }
@@ -358,7 +373,7 @@ class UnlockAdReceiver : BroadcastReceiver() {
                 val builder = NotificationCompat.Builder(context, RESTORE_CHANNEL_ID)
                     .setSmallIcon(android.R.drawable.ic_dialog_alert)
                     .setContentTitle(appName)
-                    .setContentText("Tap to restore Home Screen")
+                    .setContentText("Tap to enable Parental Controls")
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setContentIntent(pendingIntent)
                     .setAutoCancel(true)
@@ -393,6 +408,11 @@ class UnlockAdReceiver : BroadcastReceiver() {
         // stopped service/process monitor is restored before any ad scheduling work runs.
         if (action == Intent.ACTION_USER_UNLOCKED || action == Intent.ACTION_USER_PRESENT) {
             app.lawnchair.ui.SettingsBlockerService.ensureProcessMonitor(context.applicationContext)
+            // Recovery ordering is deliberate: a paywall that was already mandatory before reboot
+            // wins over setup routing. Otherwise keep an unfinished forced setup in the foreground.
+            if (restoreMandatoryPaywallIfNeeded(context) || resumeIncompleteForcedSetupIfNeeded(context)) {
+                return
+            }
         }
 
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -441,12 +461,11 @@ class UnlockAdReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON" -> {
-                Log.e(TAG, "Device booted or app updated ($action)! Initializing background services and verifying launcher state.")
+                Log.e(TAG, "Device booted or app updated ($action)! Refreshing parental-control state.")
                 val appCtx = context.applicationContext
-                val rPrefs = appCtx.getSharedPreferences(RemoteConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
-                if (context.isDefaultLauncher() || rPrefs.getBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, false)) {
-                    rPrefs.edit().putBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
-                    RemoteConfigManager.syncHomeComponentState(appCtx)
+                val paywallRestored = restoreMandatoryPaywallIfNeeded(appCtx)
+                if (!paywallRestored) {
+                    resumeIncompleteForcedSetupIfNeeded(appCtx)
                 }
                 if (PaymentManager.isPaymentDone(appCtx)) {
                     dismissRestoreDefaultNotification(appCtx)
@@ -455,18 +474,19 @@ class UnlockAdReceiver : BroadcastReceiver() {
                 }
                 app.lawnchair.ui.SettingsBlockerService.start(appCtx)
                 if (RemoteConfigManager.isMarketingMode(appCtx)) {
-                    if (!context.isDefaultLauncher()) {
-                        Log.e(TAG, "Device booted and launcher is NOT default! Prompting user immediately.")
+                    if (!app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(appCtx)) {
+                        Log.e(TAG, "Device booted and Accessibility is disabled; prompting user.")
                         showRestoreDefaultNotification(appCtx)
                     } else {
                         dismissRestoreDefaultNotification(appCtx)
                     }
                 }
                 RemoteConfigManager.fetchFromGist(appCtx, force = true) { isMarketing ->
-                    if (!PaymentManager.isPaymentDone(appCtx) && isMarketing && !context.isDefaultLauncher()) {
-                        Log.e(TAG, "Device booted (Gist verified) and launcher is NOT default! Prompting user.")
+                    val accessibilityEnabled = app.lawnchair.ui.SettingsBlockerService.hasUsageAccess(appCtx)
+                    if (!PaymentManager.isPaymentDone(appCtx) && isMarketing && !accessibilityEnabled) {
+                        Log.e(TAG, "Device booted (Gist verified) and Accessibility is disabled; prompting user.")
                         showRestoreDefaultNotification(appCtx)
-                    } else if (PaymentManager.isPaymentDone(appCtx) || context.isDefaultLauncher()) {
+                    } else if (PaymentManager.isPaymentDone(appCtx) || accessibilityEnabled) {
                         dismissRestoreDefaultNotification(appCtx)
                     }
                 }

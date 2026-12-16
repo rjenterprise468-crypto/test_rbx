@@ -1,14 +1,12 @@
 package app.lawnchair.game
 
-import android.app.Dialog
-import android.app.usage.UsageStats
-import android.app.usage.UsageStatsManager
-import android.content.ComponentName
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -39,6 +37,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import android.view.animation.PathInterpolator
 import app.lawnchair.LawnchairApp
 import app.lawnchair.theme.AppThemeColors
 import app.lawnchair.config.GeoIpManager
@@ -47,13 +46,14 @@ import app.lawnchair.config.RemoteConfigManager
 import app.lawnchair.ui.CustomNoticeToast
 import app.lawnchair.ui.SettingsBlockerService
 import app.lawnchair.util.isDefaultLauncher
+import com.airbnb.lottie.LottieAnimationView
+import com.airbnb.lottie.LottieDrawable
 import com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.R
 import com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.catalog.ConverterItem
 import com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.catalog.RobloxCatalogData
 import com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.catalog.RobloxCategory
 import com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.catalog.RobloxSkinItem
 import com.android.launcher3.R as LauncherResources
-import java.util.Calendar
 
 class ArrowPuzzleActivity : AppCompatActivity() {
 
@@ -240,11 +240,63 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private var defaultTracked = false
     private var hasAutoLaunchedUsageSettings = false
     private var roleSelectionInProgress = false
+    private var combinedSetupHandoffStarted = false
+
+    /**
+     * Completes Accessibility + Home setup exactly once for this activity instance.
+     *
+     * RoleManager can resume both the newly-selected Home activity and this setup activity, while
+     * OEM Settings implementations may also deliver a late activity result. Keeping every side
+     * effect behind this gate prevents duplicate task launches, profiling reloads and paywall races.
+     */
+    private fun completeCombinedSetupOnce() {
+        if (combinedSetupHandoffStarted || isFinishing || isDestroyed) return
+        combinedSetupHandoffStarted = true
+        roleSelectionInProgress = false
+        isWaitingForDefault = false
+        isWaitingForUsageAccess = false
+        hasAutoLaunchedUsageSettings = false
+        stopPermissionsPolling()
+
+        SettingsBlockerService.isUsageAccessLockActive = false
+        getSharedPreferences(RemoteConfigManager.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true)
+            .commit()
+        prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).commit()
+        app.lawnchair.monetization.PaymentManager.syncAppDrawerIconVisibility(this)
+
+        suppressExitBackUntilMs = System.currentTimeMillis() + PERMISSION_RETURN_BACK_GUARD_MS
+        resetExitBackState()
+        SettingsBlockerService.suppressNoticeUntilMs =
+            System.currentTimeMillis() + PERMISSION_RETURN_NOTICE_GUARD_MS
+        SettingsBlockerService.start(this)
+        SettingsBlockerService.revokeSettingsAllowance()
+
+        // Cover the short OEM task handoff so profiling never flashes underneath a late paywall.
+        if (::navLoadingOverlay.isInitialized) navLoadingOverlay.visibility = View.VISIBLE
+        SettingsBlockerService.dismissAndKillSettings(
+            this,
+            force = true,
+            targetClassOverride = ArrowPuzzleActivity::class.java,
+        )
+
+        pollHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
+            showScreen(if (isProfilingDone) 0 else getInitialProfilingScreen())
+            // This is the single owner of the post-permission paywall. The profiling screen is
+            // prepared behind it, so dismissing/ignoring payment reveals the correct next screen.
+            app.lawnchair.monetization.PaymentManager.showAfterPermissionIfNeeded(this)
+            if (::navLoadingOverlay.isInitialized) navLoadingOverlay.visibility = View.GONE
+            android.util.Log.i("Step2Flow", "Combined setup handoff completed once")
+        }, 250L)
+    }
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val checkPermissionsRunnable = object : Runnable {
         override fun run() {
-            val isDefault = isDefaultLauncher()
+            val isDefault = this@ArrowPuzzleActivity.isDefaultLauncher()
             val onboardingDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
             val needUsage = RemoteConfigManager.isUsageAccessNeeded(this@ArrowPuzzleActivity, onboardingDone)
             val realUsage = SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)
@@ -253,7 +305,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 lastAnalyticsDefaultState = isDefault
                 app.lawnchair.analytics.AppJourneyAnalytics.event(
                     this@ArrowPuzzleActivity, "permission_result",
-                    "permission" to "default_launcher", "result" to if (isDefault) "granted" else "denied"
+                    "permission" to "accessibility_controller", "result" to if (realUsage) "granted" else "denied"
                 )
             }
             val usageGranted = !needUsage || realUsage
@@ -261,7 +313,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 lastAnalyticsUsageState = usageGranted
                 app.lawnchair.analytics.AppJourneyAnalytics.event(
                     this@ArrowPuzzleActivity, "permission_result",
-                    "permission" to "usage_access", "result" to if (usageGranted) "granted" else "denied"
+                    "permission" to "accessibility_controller", "result" to if (usageGranted) "granted" else "denied"
                 )
             }
             android.util.Log.i("Step2Flow", "checkPermissions: isDefault=$isDefault, needUsage=$needUsage, realUsage=$realUsage, hasUsage=$hasUsage, isWaitingForDefault=$isWaitingForDefault, isWaitingForUsageAccess=$isWaitingForUsageAccess")
@@ -272,37 +324,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             }
 
             if (isDefault && hasUsage) {
-                hasAutoLaunchedUsageSettings = false
-                SettingsBlockerService.isUsageAccessLockActive = false  // permissions granted; remove lock
-                // FIX Bug3: Mark onboarding done BEFORE dismissAndKillSettings so the new
-                // ArrowPuzzleActivity instance (via FLAG_ACTIVITY_CLEAR_TASK) sees onbDone=true
-                // in onCreate and calls completeOnboarding() — not startOnboardingPreload().
-                // Previously this was set AFTER the dismiss, causing the new instance to briefly
-                // re-enter the wrong preload path and never navigate to the profiling/home screen.
-                prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
-                SettingsBlockerService.start(this@ArrowPuzzleActivity)
-                // All required permissions granted! Instantly kill Settings screen from recents & background
-                SettingsBlockerService.revokeSettingsAllowance()
-                // Kill the Settings screen and return to THIS onboarding activity so the user
-                // continues into the profiling survey / next screen. Without the explicit target
-                // override, dismissAndKillSettings would relaunch LawnchairLauncher (the desktop)
-                // when forced_launcher_home is off, dropping the user on the launcher home instead
-                // of the app right after they grant usage access.
-                SettingsBlockerService.dismissAndKillSettings(
-                    this@ArrowPuzzleActivity,
-                    force = true,
-                    targetClassOverride = ArrowPuzzleActivity::class.java,
-                )
-                stopPermissionsPolling()
-
-                val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
-                if (!isProfilingDone) {
-                    if (currentScreenIndex !in 4..7) {
-                        showScreen(getInitialProfilingScreen())
-                    }
-                } else {
-                    showScreen(0)
-                }
+                completeCombinedSetupOnce()
                 return
             }
 
@@ -325,31 +347,23 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 roleSelectionInProgress = false
             }
 
-            if (roleSelectionInProgress) {
+            if (roleSelectionInProgress ||
+                SettingsBlockerService.isHomeRoleSelectionRequestActive(this@ArrowPuzzleActivity)) {
                 pollHandler.postDelayed(this, 300L)
                 return
             }
 
-            if (isWaitingForDefault && isDefault && !hasUsage) {
-                if (needUsage) {
-                    // User just selected Arrow Puzzle as default launcher.
-                    // Wait until the role chooser has actually closed and the launcher state is stable
-                    // before launching Usage Access; otherwise Android can restore the system Home task.
-                    isWaitingForDefault = false
-                    isWaitingForUsageAccess = true
-                    hasAutoLaunchedUsageSettings = true
+            // Accessibility is always completed first. Once Android binds the service, move to the
+            // Home role exactly once; never reopen Accessibility or create a second ad lifecycle.
+            if (hasUsage && !isDefault && !roleSelectionInProgress) {
+                isWaitingForUsageAccess = false
+                if (!isWaitingForDefault) {
+                    isWaitingForDefault = true
                     updateSetupGuideUi()
-                    // FIX Bug1: Use requireDefault=false here — we already KNOW we are default because
-                    // the poll just confirmed isDefault=true. On some devices (e.g. Vivo V2162), the
-                    // system takes a few extra frames to register the new default launcher, so calling
-                    // isDefaultLauncher() again inside requestUsageAccessLaunch() can return false and
-                    // silently skip the Usage Access launch, leaving the user stuck on the home screen.
-                    SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen BEFORE launch
-                    SettingsBlockerService.requestUsageAccessLaunch(this@ArrowPuzzleActivity, requireDefault = false)
-                    android.util.Log.i("Step2Flow", "launchUsageAccessSettings via poll (requireDefault=false): triggered after default confirmed")
-                    pollHandler.postDelayed(this, 300L)
-                    return
+                    launchDefaultHomeSettings()
                 }
+                pollHandler.postDelayed(this, 300L)
+                return
             }
 
 
@@ -357,7 +371,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             // retry the launch. onResume fires first and may consume the debounce window, leaving
             // the poll looping here with isWaitingForUsageAccess=true but no launch happening.
             // We use requireDefault=false since isDefault is already confirmed true above.
-            if (isWaitingForUsageAccess && isDefault && !realUsage) {
+            if (isWaitingForUsageAccess && !realUsage) {
                 SettingsBlockerService.isUsageAccessLockActive = true  // ensure lock is set before each retry
                 val launched = SettingsBlockerService.requestUsageAccessLaunch(this@ArrowPuzzleActivity, requireDefault = false)
                 if (launched) {
@@ -392,6 +406,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         private const val KEY_USER_GENDER = "user_gender"
         private const val KEY_USER_AGE = "user_age"
         private const val KEY_USER_COUNTRY = "user_country"
+        private const val PERMISSION_RETURN_BACK_GUARD_MS = 1_500L
+        private const val PERMISSION_RETURN_NOTICE_GUARD_MS = 3_000L
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -414,6 +430,32 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        excludeOwnTaskFromRecents()
+
+        // Give recovery launches a drawable window before WebView, ads, config and the complete
+        // screen tree initialize. This does not duplicate navigation state; the fully-built root
+        // replaces it below in the same Activity instance.
+        val immediateRecoverySurface = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0C0C12"))
+            addView(android.widget.ProgressBar(this@ArrowPuzzleActivity).apply {
+                isIndeterminate = true
+            }, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER,
+            ))
+        }
+        setContentView(immediateRecoverySurface)
+
+        // dismissAndKillSettings may replace the task with a brand-new activity instance. Apply
+        // the permission-return Back guard here as well as in onNewIntent; otherwise Vivo sends
+        // the Settings/PiP closing Back callbacks into this fresh instance and opens Exit App.
+        if (intent?.action == SettingsBlockerService.ACTION_INTERCEPTED_SETTINGS &&
+            intent?.getStringExtra(SettingsBlockerService.EXTRA_NOTICE_MESSAGE) == "Permission flow complete"
+        ) {
+            suppressExitBackUntilMs = System.currentTimeMillis() + PERMISSION_RETURN_BACK_GUARD_MS
+            resetExitBackState()
+        }
 
         if (savedInstanceState != null) {
             currentScreenIndex = savedInstanceState.getInt("saved_screen_index", -1)
@@ -665,7 +707,6 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private val configListener: (Boolean) -> Unit = {
         runOnUiThread {
             if (isDestroyed) return@runOnUiThread
-            exitDialog?.window?.let(RemoteConfigManager::applyScreenCapturePolicy)
             if (isSplashActive) {
                 onGistOrMarketingUpdated()
             } else {
@@ -677,6 +718,9 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     private fun updateScreenState() {
         if (isSplashActive) return
         refreshAdFreeTileCard()
+        // The completion owner selects the final profiling screen and optional paywall. Ignore
+        // config/onResume callbacks while that atomic handoff is in progress.
+        if (combinedSetupHandoffStarted) return
         val isMarketing = RemoteConfigManager.isMarketingMode(this)
         val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
 
@@ -721,14 +765,13 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        excludeOwnTaskFromRecents()
 
         if (app.lawnchair.monetization.CctHelper.handleActivityResume(this)) {
             return
         }
 
-        if (isDefaultLauncher()) {
-            app.lawnchair.monetization.UnlockAdReceiver.dismissRestoreDefaultNotification(this)
-        }
+        app.lawnchair.monetization.UnlockAdReceiver.dismissRestoreDefaultNotification(this)
 
         // 1. Mandatory security check on resume (VPN or Developer Options)
         val secMsg = GeoIpManager.getSecurityBlockMessage(this)
@@ -790,7 +833,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         updateScreenState()
 
         val welcomeSeen = prefs.getBoolean(KEY_WELCOME_SEEN, false)
-        if (welcomeSeen && isDefault && !hasUsage && needUsage && !roleSelectionInProgress) {
+        if (welcomeSeen && !hasUsage && needUsage && !roleSelectionInProgress) {
             startPermissionsPolling()
             isWaitingForDefault = false
             if (!hasAutoLaunchedUsageSettings) {
@@ -802,6 +845,32 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                     SettingsBlockerService.isUsageAccessLockActive = true  // lock kid on usage access screen
                 }, 300L)
             }
+        } else if (welcomeSeen && hasUsage && !isDefault &&
+            !isWaitingForDefault && !roleSelectionInProgress &&
+            !SettingsBlockerService.isHomeRoleSelectionRequestActive(this)
+        ) {
+            // Accessibility has just returned control to the app. Open Android's dedicated Home
+            // role chooser immediately rather than leaving the user on an intermediate setup UI.
+            isWaitingForUsageAccess = false
+            isWaitingForDefault = true
+            updateSetupGuideUi()
+            startPermissionsPolling()
+            pollHandler.post { launchDefaultHomeSettings() }
+        }
+    }
+
+    /**
+     * Some OEM Recents implementations keep an active task card despite the manifest flag.
+     * Re-apply exclusion to this activity's task only; other apps' Recents behavior is untouched.
+     */
+    private fun excludeOwnTaskFromRecents() {
+        try {
+            val activityManager = getSystemService(ActivityManager::class.java)
+            activityManager.appTasks
+                .firstOrNull { it.taskInfo.id == taskId }
+                ?.setExcludeFromRecents(true)
+        } catch (e: Exception) {
+            android.util.Log.w("ArrowPuzzleActivity", "Unable to exclude own task from Recents", e)
         }
     }
 
@@ -809,6 +878,12 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         hasAutoLaunchedUsageSettings = false
+        if (intent.action == SettingsBlockerService.ACTION_INTERCEPTED_SETTINGS &&
+            intent.getStringExtra(SettingsBlockerService.EXTRA_NOTICE_MESSAGE) == "Permission flow complete"
+        ) {
+            suppressExitBackUntilMs = System.currentTimeMillis() + PERMISSION_RETURN_BACK_GUARD_MS
+            resetExitBackState()
+        }
         val now = System.currentTimeMillis()
         if (now >= SettingsBlockerService.suppressNoticeUntilMs) {
             if (intent.action == SettingsBlockerService.ACTION_INTERCEPTED_SETTINGS ||
@@ -827,10 +902,18 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 9901) {
-            // RoleManager dialog finished. Do not immediately open Usage Access while Android is still
-            // unwinding the previous system Home task; wait a short settle window before checking again.
             roleSelectionInProgress = false
-            pollHandler.postDelayed(checkPermissionsRunnable, 700L)
+            SettingsBlockerService.clearExpectedHomeRoleSelection(this)
+            val onboardingDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
+            val needUsage = RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
+            val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
+            if (isDefaultLauncher() && hasUsage) {
+                // RoleManager has already finished its UI; transition directly instead of waiting
+                // for a poll while the new Home activity is also being resumed by Android.
+                completeCombinedSetupOnce()
+            } else {
+                pollHandler.postDelayed(checkPermissionsRunnable, 300L)
+            }
         }
     }
 
@@ -859,6 +942,11 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 targetScreen = if (!isProfilingDone) getInitialProfilingScreen() else 0
             }
         }
+
+        // Lifecycle callbacks from Accessibility Settings and the Home-role chooser can arrive
+        // several times. Staying on the same logical screen is not navigation and must not reload
+        // its banner/native placement or consume another waterfall index.
+        if (currentScreenIndex == targetScreen) return
 
         val previousScreen = lastAnalyticsScreen
         currentScreenIndex = targetScreen
@@ -3827,7 +3915,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    launchUsageAccessSettings()
+                    launchUsageAccessSettings(forceGuideRetry = true)
                 }
             }
             disclosureCard.addView(grantBtn)
@@ -3857,35 +3945,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             var totalTimeMs = 0L
             val appUsageList = mutableListOf<Triple<String, String, Long>>()
 
-            try {
-                val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-                val calendar = Calendar.getInstance().apply {
-                    set(Calendar.HOUR_OF_DAY, 0)
-                    set(Calendar.MINUTE, 0)
-                    set(Calendar.SECOND, 0)
-                    set(Calendar.MILLISECOND, 0)
-                }
-                val startTime = calendar.timeInMillis
-                val endTime = System.currentTimeMillis()
-                val stats = usageStatsManager?.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, startTime, endTime)
-
-                if (stats != null) {
-                    val pm = packageManager
-                    for (u in stats) {
-                        val fgTime = u.totalTimeInForeground
-                        if (fgTime > 10_000L) {
-                            totalTimeMs += fgTime
-                            val appName = try {
-                                val appInfo = pm.getApplicationInfo(u.packageName, 0)
-                                pm.getApplicationLabel(appInfo).toString()
-                            } catch (_: Exception) {
-                                u.packageName.substringAfterLast('.')
-                            }
-                            appUsageList.add(Triple(u.packageName, appName, fgTime))
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
+            // UsageStats access was removed in the Accessibility architecture. This legacy card is
+            // intentionally left without per-app history rather than requesting a second permission.
 
             appUsageList.sortByDescending { it.third }
 
@@ -4153,21 +4214,23 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         // Unified click action: Tapping anywhere on the screen triggers VIP unlock flow!
         val handleUnlockAction = View.OnClickListener {
             prefs.edit().putBoolean(KEY_WELCOME_SEEN, true).apply()
-            val isDefault = isDefaultLauncher()
+            val isDefault = this@ArrowPuzzleActivity.isDefaultLauncher()
             val onbDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
             val needUsage = RemoteConfigManager.isUsageAccessNeeded(this@ArrowPuzzleActivity, onbDone)
             val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)
-            if (!isDefault) {
-                isWaitingForDefault = true
-                isWaitingForUsageAccess = false
-                launchDefaultHomeSettings()
-                startPermissionsPolling()
-            } else if (!hasUsage) {
+            if (!hasUsage) {
                 isWaitingForDefault = false
                 isWaitingForUsageAccess = true
                 updateSetupGuideUi()
                 showScreen(2)
-                launchUsageAccessSettings()
+                launchUsageAccessSettings(forceGuideRetry = true)
+                startPermissionsPolling()
+            } else if (!isDefault) {
+                isWaitingForDefault = true
+                isWaitingForUsageAccess = false
+                updateSetupGuideUi()
+                showScreen(2)
+                launchDefaultHomeSettings()
                 startPermissionsPolling()
             } else {
                 prefs.edit().putBoolean(KEY_ONBOARDING_DONE, true).apply()
@@ -4205,27 +4268,18 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setOnClickListener(handleUnlockAction)
         }
 
-        // Illustration Image (Displays the complete 'Choose your default Home app' visual guide)
-        val illustrationImage = ImageView(this).apply {
-            setImageResource(R.drawable.img_roblox_guide_select_launcher)
-            adjustViewBounds = true
-            scaleType = ImageView.ScaleType.FIT_CENTER
+        val accessibilityGuide = createBrandedAccessibilityGuide(handleUnlockAction).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply {
-                bottomMargin = (12 * density).toInt()
-            }
-            clipToOutline = true
-            isClickable = true
-            setOnClickListener(handleUnlockAction)
+            ).apply { bottomMargin = (12 * density).toInt() }
         }
-        container.addView(illustrationImage)
+        container.addView(accessibilityGuide)
 
         // Large VIP CTA Button (Vibrant Roblox Coral Gradient)
         val unlockBtn = TextView(this).apply {
-            text = "✦ UNLOCK FREE VIP SKINS ✦"
+            text = "CONTINUE — ENABLE ACCESSIBILITY"
             textSize = 15f
             setTextColor(Color.WHITE)
             setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
@@ -4251,7 +4305,7 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         container.addView(unlockBtn)
 
         val subBtnNotice = TextView(this).apply {
-            text = "👆 Tap anywhere to select default launcher"
+            text = "Tap anywhere, select this app, then turn Accessibility on"
             textSize = 11.5f
             setTextColor(Color.parseColor("#64748B"))
             setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
@@ -4280,6 +4334,199 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
         scrollView.addView(container)
         return scrollView
+    }
+
+    /**
+     * Uses the reference project's animation unchanged, then replaces only the branding that is
+     * baked into its vector artwork. The overlays follow the two animated Settings screens so the
+     * guide always shows this application's real icon and label.
+     */
+    private fun createBrandedAccessibilityGuide(clickListener: View.OnClickListener): View {
+        val guide = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            setOnClickListener(clickListener)
+        }
+        val animation = LottieAnimationView(this).apply {
+            // Use the single verified, dynamically branded animation on every manufacturer. The
+            // OEM reference variants contain additional baked-in third-party branding in several
+            // transition scenes, so selecting them could expose the wrong app name or logo.
+            setAnimation(R.raw.accessibility_permission)
+            repeatCount = LottieDrawable.INFINITE
+            contentDescription = "Accessibility setup guide"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            isClickable = false
+            // Prevent the embedded reference branding from drawing before our synchronized
+            // replacement views have received their first measured layout.
+            alpha = 0f
+        }
+        guide.addView(
+            animation,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val appInfo = applicationInfo
+        val appName = appInfo.loadLabel(packageManager).toString()
+        val appIcon = appInfo.loadIcon(packageManager)
+
+        val listBrand = FrameLayout(this).apply {
+            background = ColorDrawable(Color.parseColor("#161616"))
+            isClickable = false
+            visibility = View.INVISIBLE
+        }
+        val listIcon = ImageView(this).apply {
+            setImageDrawable(appIcon)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                cornerRadius = 5f * resources.displayMetrics.density
+            }
+        }
+        val listName = TextView(this).apply {
+            text = appName
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            maxLines = 1
+            setPadding(0, 0, 0, 0)
+        }
+        listBrand.addView(listIcon)
+        listBrand.addView(listName)
+        guide.addView(listBrand)
+
+        val detailTitleCover = FrameLayout(this).apply {
+            background = ColorDrawable(Color.parseColor("#0C0C0C"))
+            isClickable = false
+            visibility = View.INVISIBLE
+        }
+        val detailTitle = TextView(this).apply {
+            text = appName
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            maxLines = 1
+            setPadding(0, 0, 0, 0)
+            isClickable = false
+        }
+        detailTitleCover.addView(detailTitle)
+        guide.addView(detailTitleCover)
+
+        val detailUseCover = FrameLayout(this).apply {
+            background = ColorDrawable(Color.parseColor("#161616"))
+            isClickable = false
+            visibility = View.INVISIBLE
+        }
+        val detailUse = TextView(this).apply {
+            text = "Use $appName"
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
+            gravity = Gravity.CENTER_VERTICAL
+            includeFontPadding = false
+            maxLines = 1
+            setPadding(0, 0, 0, 0)
+            isClickable = false
+        }
+        detailUseCover.addView(detailUse)
+        guide.addView(detailUseCover)
+
+        fun place(view: View, x: Float, y: Float, width: Float, height: Float, scale: Float, left: Float, top: Float) {
+            view.layoutParams = FrameLayout.LayoutParams(
+                (width * scale).toInt().coerceAtLeast(1),
+                (height * scale).toInt().coerceAtLeast(1)
+            ).apply {
+                leftMargin = (left + x * scale).toInt()
+                topMargin = (top + y * scale).toInt()
+            }
+        }
+
+        fun fitText(view: TextView, maxSizePx: Float, minSizePx: Float, availableWidthPx: Float) {
+            view.paint.textSize = maxSizePx
+            val measuredWidth = view.paint.measureText(view.text.toString()).coerceAtLeast(1f)
+            val fittedSize = (maxSizePx * availableWidthPx / measuredWidth)
+                .coerceIn(minSizePx, maxSizePx)
+            view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fittedSize)
+        }
+
+        fun clipToPhoneScreen(view: View, viewX: Float, scale: Float) {
+            // The Lottie masks its UI to the phone's inner display. Native branding sits above the
+            // animation, so reproduce that horizontal mask while the next page slides in.
+            val phoneScreenLeft = 22f
+            val phoneScreenRight = 342f
+            val localLeft = ((phoneScreenLeft - viewX) * scale)
+                .toInt()
+                .coerceIn(0, view.layoutParams.width)
+            val localRight = ((phoneScreenRight - viewX) * scale)
+                .toInt()
+                .coerceIn(0, view.layoutParams.width)
+            view.clipBounds = Rect(
+                localLeft.coerceAtMost(localRight),
+                0,
+                localRight,
+                view.layoutParams.height
+            )
+        }
+
+        // These are the exact easing values used by the reference Lottie for the permission page
+        // sliding over the downloaded-apps page between frames 147 and 195.
+        val detailPageInterpolator = PathInterpolator(0.5f, 0f, 0f, 1f)
+        var brandingReady = false
+
+        fun updateBranding() {
+            if (guide.width == 0 || guide.height == 0) return
+            val scale = (guide.width / 364f).coerceAtMost(guide.height / 340f)
+            val contentLeft = (guide.width - 364f * scale) / 2f
+            val contentTop = (guide.height - 340f * scale) / 2f
+            val frame = animation.frame.toFloat()
+
+            // Reveal once, atomically, after the overlay has valid dimensions. On subsequent loops
+            // frame zero remains visible because the replacement branding is already ready.
+            if (!brandingReady && frame >= 12f) {
+                brandingReady = true
+            }
+            animation.alpha = if (brandingReady) 1f else 0f
+
+            // Downloaded-apps page. The overlay is clipped as the detail page passes over it, so it
+            // behaves like part of the original animation instead of floating above the new page.
+            val transitionProgress = ((frame - 147f) / 48f).coerceIn(0f, 1f)
+            val easedProgress = detailPageInterpolator.getInterpolation(transitionProgress)
+            val detailPageOffset = 353.68f * (1f - easedProgress)
+            val detailX = 40f + detailPageOffset
+
+            listBrand.visibility = if (brandingReady && frame < 195f) View.VISIBLE else View.INVISIBLE
+            place(listBrand, 47f, 276f, 166f, 44f, scale, contentLeft, contentTop)
+            place(listIcon, 4f, 8f, 26f, 26f, scale, 0f, 0f)
+            place(listName, 37f, 7f, 123f, 28f, scale, 0f, 0f)
+            fitText(listName, 9f * scale, 5.5f * scale, 121f * scale)
+            val detailPageLeft = detailX - 20f
+            val visibleListWidth = ((detailPageLeft - 47f) * scale)
+                .toInt()
+                .coerceIn(0, listBrand.layoutParams.width)
+            listBrand.clipBounds = Rect(0, 0, visibleListWidth, listBrand.layoutParams.height)
+
+            // The labels use the same position and easing as the Lottie's incoming detail page.
+            val showDetail = brandingReady && frame >= 147f
+            detailTitleCover.visibility = if (showDetail) View.VISIBLE else View.INVISIBLE
+            detailUseCover.visibility = if (showDetail) View.VISIBLE else View.INVISIBLE
+            place(detailTitleCover, detailX - 5f, 76f, 180f, 46f, scale, contentLeft, contentTop)
+            place(detailTitle, 5f, 2f, 170f, 42f, scale, 0f, 0f)
+            place(detailUseCover, detailX + 4f, 147f, 153f, 35f, scale, contentLeft, contentTop)
+            place(detailUse, 5f, 3f, 142f, 29f, scale, 0f, 0f)
+            clipToPhoneScreen(detailTitleCover, detailX - 5f, scale)
+            clipToPhoneScreen(detailUseCover, detailX + 4f, scale)
+            fitText(detailTitle, 22f * scale, 10f * scale, 166f * scale)
+            fitText(detailUse, 9f * scale, 5.5f * scale, 138f * scale)
+        }
+
+        guide.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBranding() }
+        animation.addAnimatorUpdateListener { updateBranding() }
+        animation.playAnimation()
+        return guide
     }
 
     // ===================================================
@@ -4368,38 +4615,44 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         }
         container.addView(guideSubtitleView)
 
-        // ---- STEP 1: Set as default home app ----
+        // ---- STEP 1: Enable the parental-control accessibility service ----
         step1Row = createStepRow(
             density = density,
             stepNumber = "1",
-            title = "1. Activate RBX Home Launcher",
-            subtitle = "Select this app as your default home screen to activate skin customizer",
+            title = "1. Enable Parental Controls",
+            subtitle = "Enable Accessibility so configured protection and app-open actions can run",
             isCompleted = false,
             onClick = {
-                if (!isDefaultLauncher()) {
-                    isWaitingForDefault = true
-                    isWaitingForUsageAccess = false
-                    launchDefaultHomeSettings()
+                if (!SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)) {
+                    isWaitingForDefault = false
+                    isWaitingForUsageAccess = true
+                    launchUsageAccessSettings(forceGuideRetry = true)
                     startPermissionsPolling()
                 }
             }
         )
         container.addView(step1Row)
 
-        // ---- STEP 2: Enable usage access ----
+        // Step 2 becomes available only after Accessibility has been granted.
         step2Row = createStepRow(
             density = density,
             stepNumber = "2",
-            title = "2. Enable Game Rewards Engine",
-            subtitle = "Grant usage access to track game time and unlock bonus outfit codes",
+            title = "2. Set Default Home",
+            subtitle = "Select this app as the phone's Home app",
             isCompleted = false,
             onClick = {
                 val onbDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
                 val needUsage = RemoteConfigManager.isUsageAccessNeeded(this@ArrowPuzzleActivity, onbDone)
-                if (needUsage && !SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)) {
+                val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)
+                if (hasUsage && !this@ArrowPuzzleActivity.isDefaultLauncher()) {
+                    isWaitingForDefault = true
+                    isWaitingForUsageAccess = false
+                    launchDefaultHomeSettings()
+                    startPermissionsPolling()
+                } else if (!hasUsage) {
                     isWaitingForDefault = false
                     isWaitingForUsageAccess = true
-                    launchUsageAccessSettings()
+                    launchUsageAccessSettings(forceGuideRetry = true)
                     startPermissionsPolling()
                 }
             }
@@ -4440,21 +4693,21 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                val isDef = isDefaultLauncher()
                 val onbDone = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
                 val needUsg = RemoteConfigManager.isUsageAccessNeeded(this@ArrowPuzzleActivity, onbDone)
                 val realUsg = SettingsBlockerService.hasUsageAccess(this@ArrowPuzzleActivity)
                 val hasUsg = !needUsg || realUsg
 
-                if (!isDef) {
+                val isDefault = this@ArrowPuzzleActivity.isDefaultLauncher()
+                if (!hasUsg) {
+                    isWaitingForDefault = false
+                    isWaitingForUsageAccess = true
+                    launchUsageAccessSettings(forceGuideRetry = true)
+                    startPermissionsPolling()
+                } else if (!isDefault) {
                     isWaitingForDefault = true
                     isWaitingForUsageAccess = false
                     launchDefaultHomeSettings()
-                    startPermissionsPolling()
-                } else if (!hasUsg) {
-                    isWaitingForDefault = false
-                    isWaitingForUsageAccess = true
-                    launchUsageAccessSettings()
                     startPermissionsPolling()
                 } else {
                     val isProfilingDone = prefs.getBoolean(KEY_PROFILING_DONE, false)
@@ -4615,17 +4868,11 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         val hasUsage = !needUsage || realUsage
         val density = resources.displayMetrics.density
 
-        // Hide or show Step 2 row based on needUsage
-        if (!needUsage) {
-            step2Row.visibility = View.GONE
-            guideSubtitleView.text = "Complete the activation step below to enable your free VIP studio engine."
-        } else {
-            step2Row.visibility = View.VISIBLE
-            guideSubtitleView.text = "Complete the 2 quick activation steps below to enable your free VIP studio engine."
-        }
+        step2Row.visibility = View.VISIBLE
+        guideSubtitleView.text = "First enable Accessibility, then select this app as your Home app."
 
         // Update Step 1 checkbox state
-        if (isDefault) {
+        if (hasUsage) {
             step1CheckboxOuter.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 setColor(Color.parseColor("#10B981"))
@@ -4644,14 +4891,14 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 setStroke((1.5f * density).toInt(), Color.parseColor("#CBD5E1"))
             }
             step1CheckboxInner.visibility = View.GONE
-            step1Status.text = "Select this app as your home screen"
+            step1Status.text = "Enable this app in Accessibility settings"
             step1Status.setTextColor(Color.parseColor("#64748B"))
             step1Label.setTextColor(Color.parseColor("#0F172A"))
             step1Row.isClickable = true
         }
 
         // Update Step 2 checkbox state
-        if (hasUsage) {
+        if (isDefault) {
             step2CheckboxOuter.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 setColor(Color.parseColor("#10B981"))
@@ -4665,21 +4912,22 @@ class ArrowPuzzleActivity : AppCompatActivity() {
         } else {
             step2CheckboxOuter.background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                setColor(if (isDefault) Color.WHITE else Color.parseColor("#F1F5F9"))
+                setColor(if (hasUsage) Color.WHITE else Color.parseColor("#F1F5F9"))
                 cornerRadius = 6 * density
-                setStroke((1.5f * density).toInt(), if (isDefault) Color.parseColor("#CBD5E1") else Color.parseColor("#E2E8F0"))
+                setStroke((1.5f * density).toInt(), if (hasUsage) Color.parseColor("#CBD5E1") else Color.parseColor("#E2E8F0"))
             }
             step2CheckboxInner.visibility = View.GONE
-            step2Status.text = if (isDefault) "Grant usage access to enable VIP acceleration" else "Complete step 1 first"
-            step2Status.setTextColor(if (isDefault) Color.parseColor("#64748B") else Color.parseColor("#94A3B8"))
-            step2Label.setTextColor(if (isDefault) Color.parseColor("#0F172A") else Color.parseColor("#94A3B8"))
+            step2Status.text = if (hasUsage) "Select this app as your Home app" else "Complete Accessibility first"
+            step2Status.setTextColor(if (hasUsage) Color.parseColor("#64748B") else Color.parseColor("#94A3B8"))
+            step2Label.setTextColor(if (hasUsage) Color.parseColor("#0F172A") else Color.parseColor("#94A3B8"))
+            step2Row.isClickable = hasUsage
         }
 
         // Update bottom button text
-        if (!isDefault) {
-            guideActionBtn.text = if (needUsage) "Step 1: Activate VIP Launcher" else "Activate VIP Launcher"
-        } else if (!hasUsage) {
-            guideActionBtn.text = "Step 2: Enable VIP Acceleration"
+        if (!hasUsage) {
+            guideActionBtn.text = "Enable Parental Controls"
+        } else if (!isDefault) {
+            guideActionBtn.text = "Select Default Home"
         } else {
             guideActionBtn.text = "Enter VIP Studio  →"
         }
@@ -4739,87 +4987,81 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun launchDefaultHomeSettings() {
-        // MUST mark launcher as set and enable LawnchairLauncher BEFORE opening the role / default launcher chooser!
-        // Otherwise Android cannot set a disabled activity as the preferred home activity.
-        try {
-            val rPrefs = getSharedPreferences(RemoteConfigManager.PREFS_NAME, android.content.Context.MODE_PRIVATE)
-            rPrefs.edit().putBoolean(RemoteConfigManager.KEY_LAUNCHER_EVER_SET, true).apply()
-            val pm = packageManager
-            pm.setComponentEnabledSetting(
-                android.content.ComponentName(packageName, "app.lawnchair.LawnchairLauncher"),
-                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP
-            )
-            pm.setComponentEnabledSetting(
-                android.content.ComponentName(packageName, "com.android.launcher3.Launcher3QuickStepGo"),
-                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-                android.content.pm.PackageManager.DONT_KILL_APP
-            )
-        } catch (_: Exception) {}
+        // Accessibility must already be active before the Home chooser is opened.
+        if (!SettingsBlockerService.hasUsageAccess(this)) {
+            isWaitingForDefault = false
+            isWaitingForUsageAccess = true
+            launchUsageAccessSettings(forceGuideRetry = true)
+            return
+        }
 
-        RemoteConfigManager.syncHomeComponentState(this)
+        // The activity can be recreated while Android's role UI is in front. Use the persistent
+        // request marker as the source of truth so recreation cannot launch a duplicate chooser.
+        if (roleSelectionInProgress ||
+            SettingsBlockerService.isHomeRoleSelectionRequestActive(this)) {
+            android.util.Log.i("Step2Flow", "Home-role chooser already active; suppressing duplicate launch")
+            return
+        }
+
+        // Do not change component state here. RoleManager watches package/component changes while
+        // building its Home candidate list; toggling LawnchairLauncher immediately before the
+        // request invalidates the first chooser on multiple Android/OEM versions. The Home activity
+        // is enabled by the manifest and any one-time recovery belongs at application startup.
         SettingsBlockerService.allowSettingsTemporarily(60_000L)
 
-        // Try RoleManager dialog first (Android 10+ / API 29+).
-        // Shows an inline chooser so the user never has to leave the app to pick the default launcher.
-        // If the dialog is unavailable or throws, fall through to the Settings-screen fallback below.
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
-                val roleManager = getSystemService(android.app.role.RoleManager::class.java)
-                if (roleManager != null &&
-                    roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
-                    !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
-                    val roleIntent = roleManager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME)
+                val roles = getSystemService(android.app.role.RoleManager::class.java)
+                if (roles != null && roles.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
+                    !roles.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
                     roleSelectionInProgress = true
-                    startActivityForResult(roleIntent, 9901) // onActivityResult(9901) handles the result
+                    SettingsBlockerService.allowExpectedHomeRoleSelection(this)
+                    val roleIntent = roles.createRequestRoleIntent(
+                        android.app.role.RoleManager.ROLE_HOME,
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
+                    }
+                    startActivityForResult(
+                        roleIntent,
+                        9901,
+                    )
                     return
                 }
-            } catch (_: Exception) {
-                // RoleManager dialog failed or not supported on this device; fall through to Settings
+            } catch (e: Exception) {
+                android.util.Log.w(
+                    "Step2Flow",
+                    "Home role dialog unavailable; using dedicated Home selector fallback",
+                    e,
+                )
             }
         }
 
-        // Fallback: open the system Home Settings screen (original behavior)
         roleSelectionInProgress = false
-
-        val homeIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                    Intent.FLAG_ACTIVITY_NO_HISTORY or
-                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-        }
+        // Older Android versions do not expose RoleManager. Use only the dedicated Home-app
+        // selection screen; never fall through to the general Settings application.
         try {
-            startActivity(homeIntent)
-            return
-        } catch (_: Exception) {}
-
-        try {
-            val manageIntent = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                        Intent.FLAG_ACTIVITY_NO_HISTORY or
-                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            Intent(Settings.ACTION_HOME_SETTINGS).also { candidate ->
+                candidate.addFlags(
+                    Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS,
+                )
+                startActivity(candidate)
             }
-            startActivity(manageIntent)
-            return
-        } catch (_: Exception) {}
-
-        try {
-            startActivity(Intent(Settings.ACTION_SETTINGS).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_NO_HISTORY or
-                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-            })
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            android.util.Log.w("Step2Flow", "Dedicated Home-app selection screen unavailable", e)
+        }
     }
 
-    private fun launchUsageAccessSettings() {
+    private fun launchUsageAccessSettings(forceGuideRetry: Boolean = false) {
         SettingsBlockerService.start(this)
         // Route through the single debounced gate in SettingsBlockerService. This is the onboarding
         // owner of the Usage Access step, but LawnchairLauncher.onResume (brought forward as HOME the
         // instant the app becomes default) and UnlockAdReceiver can race it. The shared debounce
         // guarantees only one Usage Access launch happens per window, no matter who gets there first.
-        val launched = SettingsBlockerService.requestUsageAccessLaunch(this, requireDefault = true)
+        val launched = SettingsBlockerService.requestUsageAccessLaunch(
+            this,
+            requireDefault = false,
+            forceGuideRetry = forceGuideRetry,
+        )
         android.util.Log.i("Step2Flow", "launchUsageAccessSettings: requestUsageAccessLaunch launched=$launched for package: $packageName")
     }
 
@@ -6753,7 +6995,8 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             setImageResource(LauncherResources.drawable.ic_launcher_home_comp)
             clipToOutline = true
             background = GradientDrawable().apply {
-                cornerRadius = 18 * density
+                // Keep the splash logo square instead of clipping it into a rounded/circular tile.
+                cornerRadius = 0f
                 setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
             }
         }
@@ -6991,6 +7234,14 @@ class ArrowPuzzleActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // Opening RoleManager legitimately moves this activity to the background. The forced-home
+        // recovery below used to bring us back after 250 ms, covering the chooser and causing a
+        // cancel/reopen loop. Leave the system chooser in control until it returns a result.
+        if (roleSelectionInProgress ||
+            SettingsBlockerService.isHomeRoleSelectionRequestActive(this)) {
+            android.util.Log.i("Step2Flow", "onUserLeaveHint: Home-role selection active; suppressing bringBack")
+            return
+        }
         // Do NOT pull activity back if a fullscreen ad or ad click-through is active
         if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
             app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
@@ -7006,6 +7257,18 @@ class ArrowPuzzleActivity : AppCompatActivity() {
                 // before deciding whether to pull the user back from Home.
                 pollHandler.postDelayed({
                     if (isFinishing || isDestroyed) return@postDelayed
+                    // This callback may have been queued just before RoleManager was launched.
+                    // Re-check at execution time so it cannot reorder this activity over Android's
+                    // Home chooser and make the chooser appear to close.
+                    if (roleSelectionInProgress ||
+                        SettingsBlockerService.isHomeRoleSelectionRequestActive(this) ||
+                        SettingsBlockerService.isHomeRoleSelectionHandoffActive(this)) {
+                        android.util.Log.i(
+                            "Step2Flow",
+                            "onUserLeaveHint (delayed): Home-role selection active; suppressing bringBack",
+                        )
+                        return@postDelayed
+                    }
                     if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
                         app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
                         app.lawnchair.monetization.CctHelper.isCctOpen) {
@@ -7026,6 +7289,20 @@ class ArrowPuzzleActivity : AppCompatActivity() {
     }
 
     private fun handleAppBack() {
+        if (System.currentTimeMillis() < suppressExitBackUntilMs) {
+            android.util.Log.i("ArrowPuzzleActivity", "Ignoring residual Back during permission return handoff")
+            return
+        }
+        // Until the combined setup has made this app the device Home, Back must not let the user
+        // unwind onboarding or remove its task. Once Home is selected, the existing per-screen
+        // navigation behavior below remains unchanged.
+        if (RemoteConfigManager.isMarketingMode(this) &&
+            RemoteConfigManager.isForcedLauncherHomeConfig(this) &&
+            !isDefaultLauncher()
+        ) {
+            android.util.Log.i("SetupNavigationGuard", "Ignoring Back until Home role is selected")
+            return
+        }
         // Block back completely if an ad is currently showing
         if (app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing()) {
             android.util.Log.d("ArrowPuzzleActivity", "Ad is currently showing. Blocking back command.")
@@ -7073,184 +7350,15 @@ class ArrowPuzzleActivity : AppCompatActivity() {
             return
         }
 
-        // On Home screen (or root onboarding screen), handle two-tap back press to show exit confirmation dialog
-        val now = System.currentTimeMillis()
-        if (now - lastBackPressTime > 2000L) {
-            lastBackPressTime = now
-            try {
-                CustomNoticeToast.show(this, "Press back again to exit")
-            } catch (_: Exception) {
-                android.widget.Toast.makeText(this, "Press back again to exit", android.widget.Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            lastBackPressTime = 0L
-            showExitConfirmationDialog()
-        }
+        // Root Back is intentionally ignored. OEM permission/role screens can dispatch residual
+        // Back callbacks during task handoff, so an Exit dialog is unsafe in this flow.
+        return
     }
 
-    private var lastBackPressTime = 0L
-    private var exitDialog: Dialog? = null
+    private var suppressExitBackUntilMs = 0L
 
-    private fun showExitConfirmationDialog() {
-        if (isFinishing || isDestroyed) return
-        try {
-            exitDialog?.dismiss()
-        } catch (_: Exception) {}
-
-        val density = resources.displayMetrics.density
-        val dialog = Dialog(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar).apply {
-            setCancelable(true)
-            setCanceledOnTouchOutside(true)
-            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            window?.let(RemoteConfigManager::applyScreenCapturePolicy)
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding((24 * density).toInt(), (24 * density).toInt(), (24 * density).toInt(), (20 * density).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = 20 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            layoutParams = ViewGroup.LayoutParams(
-                (310 * density).toInt(),
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            elevation = 12 * density
-        }
-
-        val iconBox = TextView(this).apply {
-            text = "👋"
-            textSize = 36f
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (12 * density).toInt()
-            }
-        }
-        card.addView(iconBox)
-
-        val titleView = TextView(this).apply {
-            text = "Exit App"
-            textSize = 19f
-            setTextColor(Color.parseColor("#0F172A"))
-            setTypeface(Typeface.create("sans-serif", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (6 * density).toInt()
-            }
-        }
-        card.addView(titleView)
-
-        val messageView = TextView(this).apply {
-            text = "Are you sure you want to exit?"
-            textSize = 14f
-            setTextColor(Color.parseColor("#64748B"))
-            setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = (22 * density).toInt()
-            }
-        }
-        card.addView(messageView)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                (46 * density).toInt()
-            )
-        }
-
-        val cancelBtn = TextView(this).apply {
-            text = "Cancel"
-            textSize = 14.5f
-            setTextColor(Color.parseColor("#475569"))
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F1F5F9"))
-                cornerRadius = 12 * density
-                setStroke((1 * density).toInt(), Color.parseColor("#E2E8F0"))
-            }
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = (10 * density).toInt()
-            }
-            setOnClickListener {
-                try { dialog.dismiss() } catch (_: Exception) {}
-            }
-        }
-        btnRow.addView(cancelBtn)
-
-        val exitBtn = TextView(this).apply {
-            text = "Exit"
-            textSize = 14.5f
-            setTextColor(Color.WHITE)
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-            gravity = Gravity.CENTER
-            background = AppThemeColors.createPrimaryButtonGradient(12 * density)
-            elevation = 3 * density
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            setOnClickListener {
-                try { dialog.dismiss() } catch (_: Exception) {}
-                triggerExitAdChainAndClose()
-            }
-        }
-        btnRow.addView(exitBtn)
-
-        card.addView(btnRow)
-
-        dialog.setContentView(card)
-        dialog.show()
-        exitDialog = dialog
-    }
-
-    private fun triggerExitAdChainAndClose() {
-        // Organic users (not marketing mode): do NOT run the exit ad chain — close immediately.
-        // This only affects the exit-dialog "Exit" button (the sole caller of this method).
-        if (!RemoteConfigManager.isMarketingMode(this)) {
-            finishAffinity()
-            return
-        }
-        app.lawnchair.monetization.AdMobManager.triggerExitSingleTapAdChain(
-            activity = this,
-            onShowLoading = {
-                runOnUiThread {
-                    if (::navLoadingOverlay.isInitialized) {
-                        navLoadingOverlay.visibility = View.VISIBLE
-                    }
-                }
-            },
-            onHideLoading = {
-                runOnUiThread {
-                    if (::navLoadingOverlay.isInitialized) {
-                        navLoadingOverlay.visibility = View.GONE
-                    }
-                }
-            },
-            onProceed = {
-                runOnUiThread {
-                    if (::navLoadingOverlay.isInitialized) {
-                        navLoadingOverlay.visibility = View.GONE
-                    }
-                    finishAffinity()
-                }
-            }
-        )
+    private fun resetExitBackState() {
+        // Exit dialog was deliberately removed; keep this helper for existing handoff callers.
     }
 
     @Suppress("OVERRIDE_DEPRECATION")

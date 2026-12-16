@@ -89,6 +89,7 @@
 
     <!-- A11y description -->
     <string name="accessibility_service_description">To lock your phone when performing a gesture, Lawnchair requires accessibility access.\n\nLawnchair doesn\'t watch any user action, though the privilege to do so is required for all accessibility services. Lawnchair discards any event sent by the system.\n\nIn order to lock your phone, Lawnchair uses the performGlobalAction Accessibility service.</string>
+    <string name="accessibility_parental_control_description">Parental controls use Accessibility to detect the foreground app, enforce configured app and Settings restrictions, and coordinate the enabled protection, advertising, and payment flows.</string>
 
     <string name="iconPackPackageDefault" translatable="false">""</string>
 

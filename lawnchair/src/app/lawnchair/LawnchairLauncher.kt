@@ -154,9 +154,7 @@ class LawnchairLauncher :
             }
         }
         override fun onStateTransitionComplete(finalState: LauncherState) {
-            if (finalState == LauncherState.NORMAL && !isDefaultLauncher()) {
-                defaultLauncherButton?.visibility = View.VISIBLE
-            }
+            defaultLauncherButton?.visibility = View.GONE
         }
     }
     private val configListener: (Boolean) -> Unit = { isMarketing ->
@@ -177,7 +175,7 @@ class LawnchairLauncher :
                 val profilingDone = puzzlePrefs.getBoolean("profiling_done", false)
                 val needUsage = app.lawnchair.config.RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
                 val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
-                val isDefault = isDefaultLauncher()
+                val isDefault = true
                 if (!isDefault) {
                     val now = System.currentTimeMillis()
                     if (now < SettingsBlockerService.allowSettingsUntilMs) {
@@ -186,7 +184,7 @@ class LawnchairLauncher :
                     val puzzleIntent = Intent(this, app.lawnchair.LawnchairApp.instance.guideActivityClass).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     }
-                    startActivity(puzzleIntent)
+                    launchGuideActivityOnce("config_listener_non_default")
                 } else if (!hasUsage) {
                     SettingsBlockerService.openUsageAccessSettingsDirectly(this)
                 } else if (!onboardingDone || !profilingDone) {
@@ -195,7 +193,7 @@ class LawnchairLauncher :
                                 Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                                 Intent.FLAG_ACTIVITY_SINGLE_TOP
                     }
-                    startActivity(puzzleIntent)
+                    launchGuideActivityOnce("config_listener_incomplete")
                 }
             }
         }
@@ -203,6 +201,54 @@ class LawnchairLauncher :
     private var defaultLauncherButton: View? = null
     private var hasRedirectedToSettingsOnStart = false
     private var hasPromptedUsageAccess = false
+    private var lastGuideHandoffLaunchMs = 0L
+
+    private fun launchGuideActivityOnce(reason: String) {
+        if (SettingsBlockerService.isHomeRoleSelectionHandoffActive(this)) {
+            if (app.lawnchair.LawnchairApp.instance.guideActivityClass.isInstance(LawnchairApp.currentForegroundActivity)) {
+                return
+            }
+            // Some OEMs resume the new Home activity again after RoleManager has already returned
+            // to the setup activity. Restore the existing setup task immediately instead of either
+            // waiting for the guard to expire or creating another ArrowPuzzleActivity instance.
+            val guideClassName = app.lawnchair.LawnchairApp.instance.guideActivityClass.name
+            try {
+                val activityManager = getSystemService(android.app.ActivityManager::class.java)
+                val guideTask = activityManager.appTasks.firstOrNull { task ->
+                    task.taskInfo.baseActivity?.className == guideClassName ||
+                        task.taskInfo.topActivity?.className == guideClassName
+                }
+                if (guideTask != null) {
+                    android.util.Log.i("Step2Flow", "Restoring existing guide task during Home-role result: $reason")
+                    guideTask.moveToFront()
+                    return
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("Step2Flow", "Unable to restore existing guide task", e)
+            }
+        }
+        if (app.lawnchair.LawnchairApp.instance.guideActivityClass.isInstance(LawnchairApp.currentForegroundActivity)) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val lastLaunch = maxOf(lastGuideHandoffLaunchMs, lastGuideHandoffLaunchMsProcessWide)
+        if (now - lastLaunch < GUIDE_HANDOFF_DEBOUNCE_MS) {
+            android.util.Log.i("Step2Flow", "Skipping duplicate guide handoff from $reason")
+            return
+        }
+        lastGuideHandoffLaunchMs = now
+        lastGuideHandoffLaunchMsProcessWide = now
+        val intent = Intent(this, app.lawnchair.LawnchairApp.instance.guideActivityClass).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+        }
+        android.util.Log.i("Step2Flow", "Launching single guide handoff from $reason")
+        startActivity(intent)
+        overridePendingTransition(0, 0)
+    }
+
     private lateinit var colorScheme: ColorScheme
     private var hasBackGesture = false
 
@@ -440,7 +486,7 @@ class LawnchairLauncher :
                         val profilingDone = puzzlePrefs.getBoolean("profiling_done", false)
                         val needUsage = app.lawnchair.config.RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
                         val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
-                        val isDefault = isDefaultLauncher()
+                        val isDefault = true
 
                         if (!isDefault) {
                             val now = System.currentTimeMillis()
@@ -448,7 +494,7 @@ class LawnchairLauncher :
                                 val puzzleIntent = Intent(this, app.lawnchair.LawnchairApp.instance.guideActivityClass).apply {
                                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                                 }
-                                startActivity(puzzleIntent)
+                                launchGuideActivityOnce("launcher_create_non_default")
                             }
                         } else if (!hasUsage) {
                             SettingsBlockerService.openUsageAccessSettingsDirectly(this)
@@ -458,7 +504,7 @@ class LawnchairLauncher :
                                         Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                                         Intent.FLAG_ACTIVITY_SINGLE_TOP
                             }
-                            startActivity(puzzleIntent)
+                            launchGuideActivityOnce("launcher_create_incomplete")
                         }
                     }
                 }
@@ -489,7 +535,6 @@ class LawnchairLauncher :
     override fun setupViews() {
         super.setupViews()
         ComposeInitializer.initCompose(this)
-        setupDefaultLauncherButton()
     }
 
     override fun collectStateHandlers(out: MutableList<StateManager.StateHandler<*>>) {
@@ -1108,7 +1153,7 @@ class LawnchairLauncher :
             val profilingDone = puzzlePrefs.getBoolean("profiling_done", false)
             val needUsage = app.lawnchair.config.RemoteConfigManager.isUsageAccessNeeded(this, onboardingDone)
             val hasUsage = !needUsage || SettingsBlockerService.hasUsageAccess(this)
-            val isDefault = isDefaultLauncher()
+            val isDefault = true
             if (app.lawnchair.monetization.CctHelper.isCctOpen ||
                 app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
                 app.lawnchair.monetization.AdMobManager.isAdClickGraceActive()) {
@@ -1139,7 +1184,7 @@ class LawnchairLauncher :
                                 val puzzleIntent = Intent(this, app.lawnchair.LawnchairApp.instance.guideActivityClass).apply {
                                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                                 }
-                                startActivity(puzzleIntent)
+                                launchGuideActivityOnce("launcher_resume_non_default")
                                 return
                             }
                         } else if (!hasUsage) {
@@ -1153,7 +1198,7 @@ class LawnchairLauncher :
                                         Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                                         Intent.FLAG_ACTIVITY_SINGLE_TOP
                             }
-                            startActivity(puzzleIntent)
+                            launchGuideActivityOnce("launcher_resume_incomplete")
                             return
                         }
                     }
@@ -1181,12 +1226,7 @@ class LawnchairLauncher :
 
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         restartIfPending()
-        defaultLauncherButton?.visibility = if (isDefaultLauncher()) {
-            app.lawnchair.analytics.FirestoreAnalyticsTracker.trackDefaultLauncherSet(this)
-            View.GONE
-        } else {
-            View.VISIBLE
-        }
+        defaultLauncherButton?.visibility = View.GONE
 
         dragLayer.viewTreeObserver.addOnDrawListener(object : ViewTreeObserver.OnDrawListener {
             private var handled = false
@@ -1229,65 +1269,15 @@ class LawnchairLauncher :
     }
 
     private fun openDefaultLauncherSettings() {
-        if (!isDefaultLauncher()) {
-            SettingsBlockerService.allowSettingsTemporarily(60_000L)
-        }
+        SettingsBlockerService.openUsageAccessSettingsDirectly(this)
+        return
 
         // Try RoleManager dialog first (Android 10+ / API 29+).
         // Shows an inline chooser so the user never has to leave the app to pick the default launcher.
         // If the dialog is unavailable or throws, fall through to the Settings-screen fallback below.
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            try {
-                val roleManager = getSystemService(android.app.role.RoleManager::class.java)
-                if (roleManager != null &&
-                    roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
-                    !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
-                    val roleIntent = roleManager.createRequestRoleIntent(android.app.role.RoleManager.ROLE_HOME)
-                    startActivity(roleIntent) // onResume detects default status change after dialog
-                    return
-                }
-            } catch (_: Exception) {
-                // RoleManager dialog failed or not supported on this device; fall through to Settings
-            }
-        }
+        // Home role is intentionally not requested in this branch.
 
         // Fallback: open the system Home Settings screen (original behavior)
-        val settingsIntent = Intent(Settings.ACTION_HOME_SETTINGS).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                Intent.FLAG_ACTIVITY_NO_HISTORY or
-                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-            )
-        }
-        try {
-            startActivity(settingsIntent)
-            return
-        } catch (_: Exception) {}
-
-        try {
-            val manageIntent = Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                    Intent.FLAG_ACTIVITY_NO_HISTORY or
-                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                )
-            }
-            startActivity(manageIntent)
-            return
-        } catch (_: Exception) {}
-
-        try {
-            startActivity(Intent(Settings.ACTION_SETTINGS).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                    Intent.FLAG_ACTIVITY_NO_HISTORY or
-                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                )
-            })
-        } catch (_: Exception) {}
     }
 
     private fun setupDefaultLauncherButton() {
@@ -1331,7 +1321,7 @@ class LawnchairLauncher :
         }
 
         button.layoutParams = lp
-        button.visibility = if (isDefaultLauncher()) View.GONE else View.VISIBLE
+        button.visibility = View.GONE
         dragLayer.addView(button)
         defaultLauncherButton = button
     }
@@ -1390,6 +1380,10 @@ class LawnchairLauncher :
     companion object {
         private const val FLAG_RECREATE = 1 shl 0
         private const val FLAG_RESTART = 1 shl 1
+        private const val GUIDE_HANDOFF_DEBOUNCE_MS = 5_000L
+
+        @Volatile
+        private var lastGuideHandoffLaunchMsProcessWide = 0L
 
         var sRestartFlags = 0
 

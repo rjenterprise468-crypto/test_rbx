@@ -65,13 +65,13 @@
             android:taskAffinity=""
             android:excludeFromRecents="true"
             android:exported="true"
-            android:enabled="false">
+            android:enabled="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <action android:name="android.intent.action.SHOW_WORK_APPS" />
                 <category android:name="android.intent.category.HOME" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.MONKEY"/>
+                <category android:name="android.intent.category.MONKEY" />
             </intent-filter>
             <meta-data
                 android:name="com.android.launcher3.grid.control"
@@ -118,13 +118,49 @@
             android:theme="@style/Theme.ArrowPuzzle"
             android:screenOrientation="portrait"
             android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize"
             android:exported="true" />
+
+        <activity
+            android:name="app.lawnchair.game.AccessibilityPermissionGuideActivity"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:screenOrientation="portrait"
+            android:supportsPictureInPicture="true"
+            android:taskAffinity=".accessibilityGuide"
+            android:theme="@style/Theme.AppCompat.NoActionBar" />
 
         <receiver
             android:name="app.lawnchair.monetization.UnlockAdReceiver"
             android:exported="true">
             <intent-filter>
+                <action android:name="android.intent.action.USER_UNLOCKED" />
+                <action android:name="android.intent.action.USER_PRESENT" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+             Lightweight reboot bootstrap. Its isolated process is deliberately pre-warmed during
+             Direct Boot and reads only device-protected state; the normal receiver/service remain
+             fallbacks for OEMs that restrict background activity launches.
+        -->
+        <receiver
+            android:name="app.lawnchair.monetization.DirectBootPaymentReceiver"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="true"
+            android:process=":direct_boot">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.USER_PRESENT" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

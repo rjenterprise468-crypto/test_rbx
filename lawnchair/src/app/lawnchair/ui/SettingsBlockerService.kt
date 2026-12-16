@@ -2,29 +2,25 @@ package app.lawnchair.ui
 
 import android.app.Activity
 import android.app.ActivityManager
-import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.Service
-import android.app.usage.UsageEvents
-import android.app.usage.UsageStatsManager
+import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.UserManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.app.NotificationCompat
 import app.lawnchair.LawnchairApp
-import app.lawnchair.LawnchairLauncher
 import app.lawnchair.util.isDefaultLauncher
 
 /**
@@ -34,7 +30,7 @@ import app.lawnchair.util.isDefaultLauncher
  * this service immediately intercepts it, collapses the panel, brings our app to the front,
  * and displays "Something went wrong" at the top middle.
  */
-class SettingsBlockerService : Service() {
+class SettingsBlockerService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var backgroundThread: HandlerThread? = null
@@ -60,6 +56,97 @@ class SettingsBlockerService : Service() {
     private var lastHandledSettingsKey: String? = null
     private var lastHandledSettingsAt = 0L
     private var lastForegroundOutsidePkg: String? = null
+    @Volatile private var lastAccessibilityForeground: ForegroundApp? = null
+    private var lastAccessibilityEventKey: String? = null
+    private var lastAccessibilityEventAt = 0L
+    private var lastUninstallInspectionScheduledAt = 0L
+    private var lastOwnUninstallDismissAt = 0L
+    private var lastPowerMenuInterceptAt = 0L
+    private var lastMandatoryWatchdogLaunchAt = 0L
+    private var lastSetupNavigationRestoreAt = 0L
+    @Volatile private var homeRoleUiObservedUntilMs = 0L
+    private var directBootUnlockProbe: Runnable? = null
+    private var postUnlockInitialized = false
+
+    private fun isUserUnlockedNow(): Boolean =
+        (getSystemService(Context.USER_SERVICE) as? UserManager)?.isUserUnlocked == true
+
+    private fun directBootPaywallRequired(): Boolean = try {
+        createDeviceProtectedStorageContext()
+            .getSharedPreferences("payment_direct_boot_state", Context.MODE_PRIVATE)
+            .getBoolean("mandatory_paywall_required", false)
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun waitForFirstUnlock() {
+        if (directBootUnlockProbe != null) return
+        directBootUnlockProbe = object : Runnable {
+            override fun run() {
+                if (!isUserUnlockedNow()) {
+                    handler.postDelayed(this, 100L)
+                    return
+                }
+                directBootUnlockProbe = null
+                android.util.Log.i("SettingsBlockerService", "Direct Boot monitor detected first unlock")
+                if (directBootPaywallRequired()) {
+                    try {
+                        if (!isDefaultLauncher()) {
+                            android.util.Log.i(
+                                "SettingsBlockerService",
+                                "Deferring Direct Boot paywall until app is default Home",
+                            )
+                            initializeAfterUnlock()
+                            return
+                        }
+                        if (!app.lawnchair.monetization.DirectBootPaymentReceiver.claimPaywallLaunch(
+                                this@SettingsBlockerService,
+                                "accessibility_direct_boot",
+                            )
+                        ) {
+                            initializeAfterUnlock()
+                            return
+                        }
+                        startActivity(Intent().apply {
+                            setClassName(packageName, "app.lawnchair.game.PaymentActivity")
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                                Intent.FLAG_ACTIVITY_TASK_ON_HOME or
+                                Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            putExtra("restored_by_direct_boot", true)
+                        })
+                        android.util.Log.i("SettingsBlockerService", "Direct Boot launched mandatory paywall")
+                    } catch (e: Exception) {
+                        android.util.Log.w("SettingsBlockerService", "Direct Boot paywall launch rejected", e)
+                    }
+                }
+                initializeAfterUnlock()
+            }
+        }
+        handler.post(directBootUnlockProbe!!)
+    }
+
+    private fun initializeAfterUnlock() {
+        if (postUnlockInitialized) return
+        postUnlockInitialized = true
+        app.lawnchair.config.RemoteConfigManager.initialize(
+            context = this,
+            onCachedConfigReady = { handler.post { finishAccessibilityInitialization() } },
+        )
+    }
+
+    private fun finishAccessibilityInitialization() {
+        // Accessibility is now bound and cached marketing classification is available. Hide only
+        // the launcher aliases; all explicit internal activities and receivers remain enabled.
+        app.lawnchair.monetization.PaymentManager.syncAppDrawerIconVisibility(this)
+        refreshOtherLaunchersCache()
+        if (isProtectionActive()) {
+            ensureMonitoringHealthy()
+            handler.post { checkAndBlockSettings() }
+        }
+        handler.post { restoreCriticalStateAfterBind() }
+    }
 
     private fun checkOutsideAppPaywall(pkg: String, className: String): Boolean {
         if (isSystemAuthenticationScreen(this, pkg, className)) {
@@ -76,18 +163,24 @@ class SettingsBlockerService : Service() {
 
         val lowerPkg = pkg.toLowerCase()
         if (lowerPkg == packageName.toLowerCase()) return false
-        if (lowerPkg.contains("systemui") || lowerPkg == "android") return false
+        if (lowerPkg.contains("systemui") ||
+            lowerPkg == "android" ||
+            lowerPkg.contains("inputmethod") ||
+            lowerPkg.contains("permissioncontroller") ||
+            lowerPkg in blockedPackages ||
+            lowerPkg == "com.android.vending" ||
+            cachedOtherLaunchers.containsKey(lowerPkg)
+        ) return false
 
         // If user switched to or opened a different outside app, count it
         if (lastForegroundOutsidePkg != pkg) {
             lastForegroundOutsidePkg = pkg
             app.lawnchair.monetization.PaymentManager.incrementAppOpenCount(this, pkg)
             android.util.Log.i("SettingsBlocker", "Outside app opened: " + pkg)
+            app.lawnchair.monetization.AccessibilityAdCoordinator.onExternalAppOpened(this, pkg)
         }
 
-        // Do not cover an external app or its OS authentication prompt with the paywall. The
-        // launcher presents the pending paywall when the user returns to Lawnchair.
-        return false
+        return app.lawnchair.monetization.PaymentManager.shouldShowPaywall(this)
     }
 
     @Volatile
@@ -96,15 +189,16 @@ class SettingsBlockerService : Service() {
 
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            backgroundHandler?.post { refreshOtherLaunchersCache() }
+            handler.post { refreshOtherLaunchersCache() }
         }
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isUserUnlockedNow()) return
             when (intent?.action) {
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    backgroundHandler?.post { checkAndBlockSettings() }
+                    handler.post { checkAndBlockSettings() }
                 }
             }
         }
@@ -146,21 +240,11 @@ class SettingsBlockerService : Service() {
             return true
         }
 
-        val isForcedHome = app.lawnchair.config.RemoteConfigManager.isForcedLauncherHome(this)
-        if (!isForcedHome) return false
-
-        val puzzlePrefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
-        val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
-        val profDone = puzzlePrefs.getBoolean("profiling_done", false)
-        if (!onbDone || !profDone) {
-            return true
-        }
-
-        // Pre-installed OEM system launcher (e.g. BBKLauncher2 / com.android.launcher3):
-        // When our app is default, the system launcher is only displaying Recents / Overview!
-        // Do NOT block it when isDefaultLauncher() is true so the user can use Recents and clear apps.
-        // But if our app is NOT default launcher, block it to prevent kid from using OEM home screen.
-        return !isDefaultLauncher()
+        // Accessibility-controller builds intentionally leave the OEM/system launcher as Home.
+        // It must be allowed throughout setup as well as afterward. The former onboarding gate
+        // briefly treated the expected OEM Home screen as an escape attempt before profiling_done
+        // was committed, which displayed the misleading "Please use default home screen" toast.
+        return false
     }
 
     private fun blockOtherLauncher(otherPkg: String) {
@@ -239,10 +323,10 @@ class SettingsBlockerService : Service() {
     )
 
     private fun isUninstallerApp(pkg: String): Boolean {
-        val lower = pkg.toLowerCase()
-        if (lower == packageName.toLowerCase()) return false
-        if (lower in uninstallerPackages) return true
-        return lower.contains("uninstaller") ||
+        val lower = pkg.lowercase()
+        if (lower == packageName.lowercase()) return false
+        if (uninstallerPackages.any { it.equals(pkg, ignoreCase = true) }) return true
+        val nameLooksLikeUninstaller = lower.contains("uninstaller") ||
                 lower.contains("uninst") ||
                 lower.contains("appremover") ||
                 lower.contains("app_remover") ||
@@ -264,6 +348,15 @@ class SettingsBlockerService : Service() {
                 lower.contains("app_info_manager") ||
                 lower.contains("appmanager") ||
                 lower.contains("app_manager")
+        if (!nameLooksLikeUninstaller) return false
+
+        // Avoid false positives such as Facebook App Manager and Microsoft App Manager. Unknown
+        // packages matched only by name must also declare Android's uninstall-request permission;
+        // exact packages in uninstallerPackages above remain unconditionally blocked.
+        return packageManager.checkPermission(
+            android.Manifest.permission.REQUEST_DELETE_PACKAGES,
+            pkg,
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun dismissUninstallDialog() {
@@ -388,8 +481,6 @@ class SettingsBlockerService : Service() {
         // Foreground service removed for Play Store policy compliance
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
     /**
      * Tears down this instance's process-scoped poll loop. Only used when a newer service instance
      * takes over, so we never run two loops at once. NOT called from onDestroy — see onDestroy().
@@ -435,24 +526,44 @@ class SettingsBlockerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundServiceWithNotification()
-        if (!isRunning) {
+        if (isUserUnlockedNow() && !isRunning) {
             startMonitoring()
         }
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!isUserUnlockedNow() ||
+            !hasUsageAccess(this) ||
+            isDefaultLauncher() ||
+            app.lawnchair.monetization.PaymentManager.isPaymentDone(this)
+        ) return
+
+        // The setup UI was removed from Recents while Accessibility is already active but the
+        // required Home role is still incomplete. AccessibilityService is deliberately hosted in
+        // a separate process and stopWithTask=false, so restore the existing setup task immediately
+        // instead of waiting for the watchdog/OEM service reconnect cycle.
+        android.util.Log.w("SettingsBlockerService", "Setup task removed before Home role; restoring immediately")
+        handler.post {
+            checkAndBlockSettings()
+            try {
+                startActivity(Intent(this, LawnchairApp.instance.guideActivityClass).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+                })
+            } catch (e: Exception) {
+                android.util.Log.w("SettingsBlockerService", "Immediate task-removal restore failed", e)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        startForegroundServiceWithNotification()
-        // If a PREVIOUS instance's process-scoped loop is still polling (because we deliberately do
-        // not stop it in onDestroy), shut that one down first. Otherwise a re-created service would
-        // leave two poll loops running, doubling every block action and risking a relaunch storm.
         aliveInstance?.takeIf { it !== this }?.stopMonitorLoop()
-        // Keep a process-scoped strong reference so the monitor survives the system stopping this
-        // service ("app idle"). See the comment in onDestroy() for the full reasoning.
         aliveInstance = this
-        startMonitoring()
-        backgroundHandler?.post { refreshOtherLaunchersCache() }
         try {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_PACKAGE_ADDED)
@@ -471,7 +582,530 @@ class SettingsBlockerService : Service() {
         } catch (_: Exception) {}
     }
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        aliveInstance = this
+        LawnchairApp.instance.accessibilityService = this
+        android.util.Log.i("SettingsBlockerService", "Accessibility parental-control monitor connected")
+        if (!isUserUnlockedNow()) {
+            android.util.Log.i("SettingsBlockerService", "Accessibility bound during Direct Boot; waiting for first unlock")
+            waitForFirstUnlock()
+            return
+        }
+        initializeAfterUnlock()
+    }
+
+    private fun restoreCriticalStateAfterBind() {
+        // Accessibility binding and the Activity result flow race on some OEMs. The Home chooser
+        // may already be visible by the time cached config finishes loading; bringing the guide
+        // activity to the front here would cover RequestRoleActivity and make it look as though the
+        // chooser never opened. The persistent marker is written immediately before RoleManager is
+        // launched, so it is safe across the service's separate process.
+        if (isHomeRoleSelectionRequestActive(this)) {
+            android.util.Log.i(
+                "SettingsBlockerService",
+                "Home-role chooser active; skipping setup restore after Accessibility bind",
+            )
+            return
+        }
+
+        val paymentManager = app.lawnchair.monetization.PaymentManager
+        if (paymentManager.isMandatoryPaywallRequired(this)) {
+            android.util.Log.i("SettingsBlockerService", "Restoring mandatory paywall immediately after service bind")
+            paymentManager.showPaywall(applicationContext, "accessibility_bind_restore")
+            return
+        }
+
+        if (!app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this) ||
+            !app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)
+        ) return
+        val prefs = getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
+        val onboardingDone = prefs.getBoolean("onboarding_done", false)
+        val profilingDone = prefs.getBoolean("profiling_done", false)
+        if (onboardingDone && profilingDone) return
+        try {
+            android.util.Log.i(
+                "SettingsBlockerService",
+                "Resuming incomplete setup immediately after service bind: onboarding=$onboardingDone profiling=$profilingDone",
+            )
+            startActivity(Intent(this, LawnchairApp.instance.guideActivityClass).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            })
+        } catch (e: Exception) {
+            android.util.Log.w("SettingsBlockerService", "Unable to restore critical UI after service bind", e)
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (!isUserUnlockedNow()) return
+        val pkg = event?.packageName?.toString()?.trim().orEmpty()
+        if (pkg.isEmpty()) return
+        val cls = event?.className?.toString()?.trim().orEmpty()
+        val now = System.currentTimeMillis()
+
+        val directHomeRoleUi = isDirectHomeRoleUi(pkg, cls)
+        if (directHomeRoleUi) {
+            homeRoleUiObservedUntilMs = now + HOME_ROLE_UI_OBSERVATION_CACHE_MS
+        }
+        val settingsBehindChooser = isSettingsHostPackage(pkg) && isHomeRoleUiActuallyVisible(now)
+
+        // RoleManager's Home chooser is hosted by PermissionController, but OEM accessibility
+        // events often expose only generic child classes such as ScrollView or AlertDialog. During
+        // an explicit, app-initiated Home request, allow that package before the strict uninstall
+        // and Settings classifiers see those ambiguous child nodes.
+        if (directHomeRoleUi || settingsBehindChooser || isExpectedHomeRoleSelection(this, pkg, cls)) {
+            // Keep the watchdog's foreground snapshot aligned with the visible role UI. Without
+            // this assignment it can retain the Accessibility Settings screen that was underneath
+            // the chooser and close the chooser roughly one second after its first launch.
+            if (directHomeRoleUi || !isSettingsHostPackage(pkg)) {
+                lastAccessibilityForeground = ForegroundApp(pkg, cls)
+            }
+            android.util.Log.d("SettingsBlockerService", "Allowing requested Home-role UI: $pkg/$cls")
+            return
+        }
+
+        // Before this app has been selected as Home, keep an incomplete marketing setup in the
+        // foreground when the user presses Home or opens Recents. Accessibility window events are
+        // used instead of a blind timer so legitimate destinations (RoleManager, permission UI,
+        // ads, CCT and payment) are never covered by a speculative activity launch.
+        if (restoreIncompleteSetupAfterSystemNavigation(pkg, cls, event?.eventType ?: 0, now)) return
+
+        // Constant-time control-center Settings fast path. Do this before any Accessibility tree
+        // inspection: on slower OEM builds rootInActiveWindow can block the service thread for
+        // 1-4 seconds, which leaves Settings visible and actionable. The existing restriction
+        // function retains all setup/temporary-allowance exceptions.
+        val lowerPkg = pkg.lowercase()
+        val isSettingsPackage = pkg in blockedPackages ||
+            (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
+            lowerPkg.endsWith(".settings") || lowerPkg.contains(".settings.")
+        if (isSettingsPackage && isRestrictedScreen(pkg, cls, now)) {
+            lastAccessibilityForeground = ForegroundApp(pkg, cls)
+            android.util.Log.i("SettingsBlockerService", "Fast Settings block: $pkg/$cls")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 16L)
+            blockSettings(pkg, cls)
+            val attempt = if (isAppInfoScreen(pkg, cls)) "app_info" else "settings"
+            app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, attempt)
+            return
+        }
+
+        // Global power/restart sheets are hosted by SystemUI rather than Settings.
+        if (interceptPowerMenuIfVisible(pkg, cls, now, event?.eventType ?: 0)) return
+
+        // ColorOS/OPPO renders its uninstall confirmation inside the OEM launcher process, so the
+        // package/class-only checks below deliberately see an allowed Home app and miss it. Inspect
+        // the actual dialog before applying the normal launcher exemption. The short retries cover
+        // OEMs that publish WINDOW_STATE_CHANGED just before the dialog hierarchy is attached.
+        if (isPotentialOwnUninstallDialogHost(pkg)) {
+            if (inspectAndHandleOwnUninstall("event")) return
+            if (now - lastUninstallInspectionScheduledAt >= UNINSTALL_INSPECTION_THROTTLE_MS) {
+                lastUninstallInspectionScheduledAt = now
+                handler.postDelayed({ inspectAndHandleOwnUninstall("retry-16ms") }, 16L)
+                handler.postDelayed({ inspectAndHandleOwnUninstall("retry-48ms") }, 48L)
+            }
+        }
+
+        // Strict protection priority (all before debounce, ads, CCT, and paywall logic):
+        // 1) uninstall attempt, 2) App Info, 3) other restricted Settings, 4) blocked tools.
+        if (blockUninstallAttemptImmediatelyIfNeeded(pkg, cls, "accessibility-event")) return
+        if (isProtectionActive() && isAppInfoScreen(pkg, cls)) {
+            lastAccessibilityForeground = ForegroundApp(pkg, cls)
+            android.util.Log.i("SettingsBlockerService", "Priority 2 App Info block: $pkg/$cls")
+            revokeSettingsAllowance()
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            blockSettings(pkg, cls)
+            app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, "app_info")
+            return
+        }
+        if (isRestrictedScreen(pkg, cls, now)) {
+            lastAccessibilityForeground = ForegroundApp(pkg, cls)
+            android.util.Log.i("SettingsBlockerService", "Priority 3 Settings block: $pkg/$cls")
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            checkAndBlockSettings()
+            val paymentType = if (pkg.equals("com.android.vending", ignoreCase = true)) "playstore" else "settings"
+            app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, paymentType)
+            return
+        }
+        if (blockListedSecurityAppImmediatelyIfNeeded(pkg, cls, "accessibility-event")) return
+
+        val key = "$pkg|$cls|${event?.eventType}"
+        if (key == lastAccessibilityEventKey && now - lastAccessibilityEventAt < ACCESSIBILITY_EVENT_DEBOUNCE_MS) {
+            return
+        }
+        lastAccessibilityEventKey = key
+        lastAccessibilityEventAt = now
+        lastAccessibilityForeground = ForegroundApp(pkg, cls)
+        android.util.Log.d("SettingsBlockerService", "Foreground event: pkg=$pkg class=$cls type=${event?.eventType}")
+
+        checkAndBlockSettings()
+    }
+
+    private fun isDirectHomeRoleUi(pkg: String, cls: String): Boolean {
+        return pkg.lowercase().contains("permissioncontroller") || isDefaultAppPicker(cls, pkg)
+    }
+
+    private fun isSettingsHostPackage(pkg: String): Boolean {
+        val lowerPkg = pkg.lowercase()
+        return lowerPkg == "com.android.settings" ||
+            lowerPkg.startsWith("com.android.settings.") ||
+            lowerPkg.endsWith(".settings") ||
+            lowerPkg.contains(".settings.")
+    }
+
+    /**
+     * Cross-process-safe source of truth for the RoleManager chooser.
+     *
+     * The short cache keeps the 60 Hz watchdog inexpensive. On expiry, Accessibility's interactive
+     * windows are queried directly, so a chooser that remains untouched for a long time is still
+     * protected and an old SharedPreferences snapshot cannot bring our activity over it.
+     */
+    private fun isHomeRoleUiActuallyVisible(now: Long): Boolean {
+        if (isDefaultLauncher()) return false
+        if (now < homeRoleUiObservedUntilMs) return true
+        val visible = try {
+            windows.any { window ->
+                val root = window.root ?: return@any false
+                try {
+                    isDirectHomeRoleUi(
+                        root.packageName?.toString().orEmpty(),
+                        root.className?.toString().orEmpty(),
+                    )
+                } finally {
+                    @Suppress("DEPRECATION")
+                    root.recycle()
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.d("SettingsBlockerService", "Unable to inspect Home-role windows", e)
+            false
+        }
+        if (visible) {
+            homeRoleUiObservedUntilMs = now + HOME_ROLE_UI_OBSERVATION_CACHE_MS
+        }
+        return visible
+    }
+
+    private fun restoreIncompleteSetupAfterSystemNavigation(
+        pkg: String,
+        cls: String,
+        eventType: Int,
+        now: Long,
+    ): Boolean {
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) return false
+        if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this) ||
+            !app.lawnchair.config.RemoteConfigManager.isForcedLauncherHomeConfig(this) ||
+            app.lawnchair.monetization.PaymentManager.isPaymentDone(this) ||
+            isDefaultLauncher()
+        ) return false
+
+        // The app and this Accessibility service run in separate processes. A preference marker
+        // can therefore be stale in this process even after the app has launched RoleManager.
+        // The live interactive-window list is authoritative: never cover a visible Home chooser.
+        if (isHomeRoleUiActuallyVisible(now)) return false
+
+        // RoleManager temporarily exposes the OEM launcher/SystemUI while its chooser owns the
+        // foreground. Restoring our setup task during that transition places it over the chooser,
+        // making the dialog look as though it closed. The marker is device-protected and therefore
+        // survives activity recreation while Android is handling the request.
+        if (isHomeRoleSelectionRequestActive(this)) return false
+
+        // These flows own the foreground until they finish. In particular, replacing the
+        // permission walkthrough or RoleManager creates loops and duplicate activity launches.
+        if (isAccessibilityGuideActive || isUsageAccessLockActive ||
+            app.lawnchair.monetization.AdMobManager.isAdCurrentlyShowing() ||
+            app.lawnchair.monetization.AdMobManager.isAdClickGraceActive() ||
+            app.lawnchair.monetization.CctHelper.isCctOpen ||
+            app.lawnchair.monetization.PaymentManager.isMandatoryPaywallRequired(this)
+        ) return false
+
+        val lowerPkg = pkg.lowercase()
+        val lowerCls = cls.lowercase()
+        if (lowerPkg == packageName.lowercase()) return false
+        if (now - lastLauncherScanTime > 30_000L || cachedOtherLaunchers.isEmpty()) {
+            refreshOtherLaunchersCache(now)
+        }
+        val isKnownHome = cachedOtherLaunchers.containsKey(lowerPkg)
+        val isSystemOverview = lowerPkg.contains("systemui") &&
+            (lowerCls.contains("recent") || lowerCls.contains("overview"))
+        if (!isKnownHome && !isSystemOverview) return false
+
+        // Window-state callbacks can be duplicated by OEM launchers. One restore per frame is
+        // sufficient and avoids creating multiple guide instances.
+        if (now - lastSetupNavigationRestoreAt < SETUP_NAVIGATION_RESTORE_DEBOUNCE_MS) return true
+        lastSetupNavigationRestoreAt = now
+
+        return try {
+            val targetClass = LawnchairApp.instance.guideActivityClass
+            var movedExistingTask = false
+            try {
+                val activityManager = getSystemService(ActivityManager::class.java)
+                val targetName = targetClass.name
+                val task = activityManager.appTasks.firstOrNull {
+                    it.taskInfo.baseActivity?.className == targetName ||
+                        it.taskInfo.topActivity?.className == targetName
+                }
+                if (task != null) {
+                    task.moveToFront()
+                    movedExistingTask = true
+                }
+            } catch (e: Exception) {
+                android.util.Log.d("SetupNavigationGuard", "Existing task restore unavailable", e)
+            }
+            if (!movedExistingTask) {
+                startActivity(Intent(this, targetClass).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                })
+            }
+            android.util.Log.i(
+                "SetupNavigationGuard",
+                "Restored incomplete setup after system navigation: $pkg/$cls existing=$movedExistingTask",
+            )
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("SetupNavigationGuard", "Unable to restore incomplete setup", e)
+            false
+        }
+    }
+
+    /**
+     * Cross-OEM power-menu detector. Resource IDs/classes are preferred because they remain stable
+     * across languages; visible/accessibility wording is only a fallback and must still come from a
+     * SystemUI package. Emergency/SOS text alone never qualifies.
+     */
+    private fun interceptPowerMenuIfVisible(pkg: String, cls: String, now: Long, eventType: Int): Boolean {
+        val lowerPkg = pkg.lowercase()
+        val isSystemUi = lowerPkg == "com.android.systemui" ||
+            lowerPkg.endsWith(".systemui") ||
+            lowerPkg in POWER_MENU_SYSTEM_UI_PACKAGES
+        if (!isSystemUi) return false
+        if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) return false
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
+
+        val lowerClass = cls.lowercase()
+        var resourceSignal = lowerClass.contains("globalactions") ||
+            lowerClass.contains("global_actions") ||
+            lowerClass.contains("powerdialog") ||
+            lowerClass.contains("shutdownmenu")
+        var wordingSignal = false
+        // Ordinary notification-shade/Quick Settings updates are TYPE_WINDOW_CONTENT_CHANGED and
+        // can arrive in a burst just before the Settings gear opens. Never query the complete UI
+        // tree for those generic events. Power menus generate a window-state/windows-changed event;
+        // explicit OEM global-actions classes remain eligible regardless of event type.
+        val isWindowTransition = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        if (!resourceSignal && !isWindowTransition) return false
+        val root = rootInActiveWindow
+        if (root != null) {
+            val pending = java.util.ArrayDeque<AccessibilityNodeInfo>()
+            pending.add(root)
+            var inspected = 0
+            while (pending.isNotEmpty() && inspected < MAX_POWER_MENU_NODES) {
+                val node = pending.removeFirst()
+                inspected++
+                val viewId = node.viewIdResourceName.orEmpty().lowercase()
+                if (POWER_MENU_RESOURCE_HINTS.any(viewId::contains)) resourceSignal = true
+
+                val words = buildString {
+                    node.text?.let { append(it).append(' ') }
+                    node.contentDescription?.let { append(it) }
+                }.lowercase()
+                if (POWER_MENU_WORD_HINTS.any(words::contains)) wordingSignal = true
+
+                for (index in 0 until node.childCount) {
+                    node.getChild(index)?.let(pending::addLast)
+                }
+            }
+        }
+        if (!resourceSignal && !wordingSignal) return false
+
+        // Multiple window/content events are normal while SystemUI animates this sheet. Oplus can
+        // also reopen ActionsDialog while the hardware button remains held. Keep dismissing those
+        // repeats, but do not launch duplicate paywalls.
+        if (now - lastPowerMenuInterceptAt < POWER_MENU_INTERCEPT_DEBOUNCE_MS) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            return true
+        }
+        lastPowerMenuInterceptAt = now
+        val dismissed = performGlobalAction(GLOBAL_ACTION_BACK)
+        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 180L)
+        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 500L)
+        android.util.Log.i(
+            "SettingsBlockerService",
+            "Power menu intercepted: pkg=$pkg class=$cls resource=$resourceSignal wording=$wordingSignal dismissed=$dismissed",
+        )
+        handler.postDelayed({
+            app.lawnchair.monetization.PaymentManager.showPaywall(this, "protected_power_menu")
+        }, 100L)
+        return true
+    }
+
+    private fun isPotentialOwnUninstallDialogHost(pkg: String): Boolean {
+        val lowerPkg = pkg.lowercase()
+        return lowerPkg.contains("launcher") ||
+                lowerPkg.contains("packageinstaller") ||
+                lowerPkg.contains("permissioncontroller") ||
+                lowerPkg.contains("packagemanager")
+    }
+
+    private fun inspectAndHandleOwnUninstall(trigger: String): Boolean {
+        if (!dismissOwnUninstallDialogIfVisible(trigger)) return false
+        app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, "uninstall")
+        return true
+    }
+
+    /**
+     * Dismisses only an uninstall confirmation that names this application. This keeps the OEM Home
+     * launcher usable and avoids treating every launcher-owned alert as a restricted screen.
+     */
+    private fun dismissOwnUninstallDialogIfVisible(trigger: String): Boolean {
+        if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) return false
+        if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) return false
+
+        val root = rootInActiveWindow ?: return false
+        val rootPkg = root.packageName?.toString().orEmpty()
+        if (!isPotentialOwnUninstallDialogHost(rootPkg)) return false
+
+        val appLabel = try {
+            applicationInfo.loadLabel(packageManager).toString().trim()
+        } catch (_: Exception) {
+            ""
+        }
+        if (appLabel.isEmpty()) return false
+
+        var titleText = ""
+        var confirmText = ""
+        var cancelNode: AccessibilityNodeInfo? = null
+        val pending = java.util.ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        var inspected = 0
+        while (pending.isNotEmpty() && inspected < MAX_UNINSTALL_DIALOG_NODES) {
+            val node = pending.removeFirst()
+            inspected++
+            val viewId = node.viewIdResourceName.orEmpty()
+            val text = node.text?.toString()?.trim().orEmpty()
+            when {
+                viewId.endsWith(":id/alertTitle") -> titleText = text
+                viewId == "android:id/button1" -> confirmText = text
+                viewId == "android:id/button2" -> cancelNode = node
+            }
+            for (index in 0 until node.childCount) {
+                node.getChild(index)?.let(pending::addLast)
+            }
+        }
+
+        val lowerTitle = titleText.lowercase()
+        val lowerConfirm = confirmText.lowercase()
+        val namesThisApp = lowerTitle.contains(appLabel.lowercase())
+        val saysUninstall = lowerTitle.contains("uninstall") ||
+                lowerTitle.contains("remove") ||
+                lowerTitle.contains("delete") ||
+                lowerConfirm.contains("uninstall") ||
+                lowerConfirm.contains("remove") ||
+                lowerConfirm.contains("delete")
+        if (!namesThisApp || !saysUninstall || cancelNode == null) return false
+
+        val now = System.currentTimeMillis()
+        if (now - lastOwnUninstallDismissAt < OWN_UNINSTALL_DISMISS_THROTTLE_MS) return true
+        lastOwnUninstallDismissAt = now
+
+        val clickedCancel = try {
+            cancelNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Exception) {
+            false
+        }
+        val dismissed = clickedCancel || performGlobalAction(GLOBAL_ACTION_BACK)
+        android.util.Log.i(
+            "SettingsBlockerService",
+            "Own uninstall dialog intercepted: host=$rootPkg trigger=$trigger cancelClicked=$clickedCancel dismissed=$dismissed",
+        )
+        return dismissed
+    }
+
+    private fun isProtectionActive(): Boolean =
+        app.lawnchair.config.RemoteConfigManager.isMarketingMode(this) &&
+            !app.lawnchair.monetization.PaymentManager.isPaymentDone(this)
+
+    private fun isAppInfoScreen(pkg: String, cls: String): Boolean {
+        val lowerPkg = pkg.lowercase()
+        val lowerCls = cls.lowercase()
+        val isSettingsApp = pkg in blockedPackages ||
+            (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
+            lowerPkg.endsWith(".settings") ||
+            lowerPkg.contains(".settings.") ||
+            lowerPkg.contains("permissioncontroller")
+        return lowerCls.contains("installedappdetails") ||
+            lowerCls.contains("manageapplications") ||
+            (isSettingsApp && (
+                lowerCls.contains("appinfo") ||
+                    lowerCls.contains("oplussubsettings") ||
+                    lowerCls.contains("appdetails")
+                ))
+    }
+
+    private fun blockUninstallAttemptImmediatelyIfNeeded(pkg: String, cls: String, source: String): Boolean {
+        if (!isProtectionActive()) return false
+        if (pkg.equals(packageName, ignoreCase = true)) return false
+        if (isSystemAuthenticationScreen(this, pkg, cls)) return false
+        if (!isUninstallAttempt(pkg, cls)) return false
+
+        lastAccessibilityForeground = ForegroundApp(pkg, cls)
+        android.util.Log.i(
+            "SettingsBlockerService",
+            "Priority 1 uninstall-attempt block: pkg=$pkg class=$cls source=$source",
+        )
+        dismissUninstallSurfaceImmediately()
+        app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, "uninstall")
+        return true
+    }
+
+    /**
+     * Package-installer activities are unambiguous uninstall attempts. Back out before doing any
+     * task switching or payment work, then repeat on the next frames for OEMs that report the
+     * window event just before their confirmation surface becomes actionable.
+     */
+    private fun dismissUninstallSurfaceImmediately() {
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+        }
+        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 16L)
+        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 48L)
+    }
+
+    private fun blockListedSecurityAppImmediatelyIfNeeded(pkg: String, cls: String, source: String): Boolean {
+        if (!isProtectionActive()) return false
+        if (pkg.equals(packageName, ignoreCase = true)) return false
+        if (isSystemAuthenticationScreen(this, pkg, cls)) return false
+        if (!isUninstallerApp(pkg)) return false
+
+        lastAccessibilityForeground = ForegroundApp(pkg, cls)
+        android.util.Log.i(
+            "SettingsBlockerService",
+            "Priority 4 blocked uninstaller/security app: pkg=$pkg class=$cls source=$source",
+        )
+        dismissUninstallDialog()
+        return true
+    }
+
+    override fun onInterrupt() {
+        android.util.Log.w("SettingsBlockerService", "Accessibility parental-control monitor interrupted")
+    }
+
     override fun onDestroy() {
+        stopMonitorLoop()
+        if (aliveInstance === this) aliveInstance = null
+        if (LawnchairApp.instance.accessibilityService === this) {
+            LawnchairApp.instance.accessibilityService = null
+        }
         // PROCESS-SCOPED MONITORING (do NOT tear the poll down here).
         //
         // OEM power management (observed on realme/ColorOS and Samsung) stops this service a few
@@ -520,19 +1154,44 @@ class SettingsBlockerService : Service() {
 
     private fun checkAndBlockSettings() {
         if (!app.lawnchair.config.RemoteConfigManager.isMarketingMode(this)) {
-            stopMonitorLoop()
-            stopSelf()
             return
         }
 
         // Premium purchased — unlock EVERYTHING (Settings, Play Store, Default Apps, Uninstall) and shut down blocker
         if (app.lawnchair.monetization.PaymentManager.isPaymentDone(this)) {
-            stopMonitorLoop()
-            stopSelf()
+            return
+        }
+
+        // RoleManager is layered over the Accessibility Settings task on several OEMs. Do not let
+        // the watchdog act on that underlying Settings snapshot while the chooser window exists.
+        if (isHomeRoleUiActuallyVisible(System.currentTimeMillis())) return
+
+        // Once payment is mandatory, it owns foreground recovery. Do not route through onboarding,
+        // Settings notices, or app-target activities; those competing tasks caused a 4-5 second
+        // first-draw delay after unlock. The manager's cross-process gate prevents this 16 ms
+        // watchdog from creating duplicate launches.
+        if (app.lawnchair.monetization.PaymentManager.isMandatoryPaywallRequired(this)) {
+            val now = System.currentTimeMillis()
+            if (now - lastMandatoryWatchdogLaunchAt >= 1_000L) {
+                lastMandatoryWatchdogLaunchAt = now
+                app.lawnchair.monetization.PaymentManager.showPaywall(this, "mandatory_watchdog")
+            }
             return
         }
 
         val topApp = getForegroundApp() ?: return
+
+        // Some OEMs report only generic SystemUI accessibility events when the setup task is
+        // removed, so the event-driven Recents guard cannot identify the transition. The watchdog
+        // already resolves the actual foreground package every 16 ms; feed that authoritative Home
+        // package through the same guarded recovery path. RoleManager, ads, CCT and payment retain
+        // their existing exemptions inside restoreIncompleteSetupAfterSystemNavigation().
+        if (restoreIncompleteSetupAfterSystemNavigation(
+                topApp.packageName,
+                topApp.className,
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                System.currentTimeMillis(),
+            )) return
 
         // If our own app is detected as top app, do nothing
         if (topApp.packageName.equals(packageName, ignoreCase = true)) {
@@ -545,6 +1204,50 @@ class SettingsBlockerService : Service() {
             android.util.Log.i("SettingsBlocker", "Allowing system authentication screen: ${topApp.packageName}/${topApp.className}")
             return
         }
+
+        if (isExpectedHomeRoleSelection(this, topApp.packageName, topApp.className)) {
+            android.util.Log.d(
+                "SettingsBlockerService",
+                "Allowing requested Home-role foreground UI: ${topApp.packageName}/${topApp.className}",
+            )
+            return
+        }
+
+        // Defensive copy of the same strict priority used by onAccessibilityEvent. This handles a
+        // foreground task restored by Android without a new window event. Every level runs before
+        // ad/CCT/paywall bypasses.
+        if (blockUninstallAttemptImmediatelyIfNeeded(
+                topApp.packageName,
+                topApp.className,
+                "foreground-check",
+            )) return
+
+        val priorityNow = System.currentTimeMillis()
+        if (isAppInfoScreen(topApp.packageName, topApp.className)) {
+            android.util.Log.i(
+                "SettingsBlockerService",
+                "Priority 2 App Info block (foreground-check): ${topApp.packageName}/${topApp.className}",
+            )
+            revokeSettingsAllowance()
+            blockSettings(topApp.packageName, topApp.className)
+            app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, "app_info")
+            return
+        }
+        if (isRestrictedScreen(topApp.packageName, topApp.className, priorityNow)) {
+            android.util.Log.i(
+                "SettingsBlockerService",
+                "Priority 3 Settings block (foreground-check): ${topApp.packageName}/${topApp.className}",
+            )
+            blockSettings(topApp.packageName, topApp.className)
+            val paymentType = if (topApp.packageName.equals("com.android.vending", ignoreCase = true)) "playstore" else "settings"
+            app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, paymentType)
+            return
+        }
+        if (blockListedSecurityAppImmediatelyIfNeeded(
+                topApp.packageName,
+                topApp.className,
+                "foreground-check",
+            )) return
 
         val topPkgLower = topApp.packageName.toLowerCase()
         val isBrowserOrCctApp = topPkgLower.contains("chrome") ||
@@ -601,23 +1304,6 @@ class SettingsBlockerService : Service() {
         val onboardingComplete = onbDoneForRecovery &&
                 puzzlePrefsOnb.getBoolean("profiling_done", false)
 
-        // LOST-DEFAULT RECOVERY.
-        // With ONLY the default-launcher + usage-access permissions we cannot press BACK (that is an
-        // accessibility-only action), so we cannot stop a launcher switch mid-tap. Instead we make the
-        // switch pointless: once setup has completed, if we are no longer the default launcher then the
-        // child escaped, so immediately re-open the system Home-app chooser and keep doing so until we
-        // are set back. Gated on onboarding_done so the FIRST-TIME selection during onboarding (where
-        // we are legitimately not default yet) is never disturbed. Throttled so it cannot storm.
-        if (onbDoneForRecovery && !isDefaultLauncher()) {
-            val nowRecover = System.currentTimeMillis()
-            if (nowRecover - lastLostDefaultRecoverMs > LOST_DEFAULT_RECOVER_THROTTLE_MS) {
-                lastLostDefaultRecoverMs = nowRecover
-                android.util.Log.i("SettingsBlocker", "Lost default launcher after setup -> forcing re-selection")
-                forceResetDefaultLauncher()
-            }
-            return
-        }
-
         // 1a. REMOVED: the Recents/Overview block.
         //
         // It contradicted shouldBlockLauncher(), which documents the intended behaviour:
@@ -642,21 +1328,6 @@ class SettingsBlockerService : Service() {
             return
         }
 
-        // 2. If an uninstaller app is opened, ALWAYS BLOCK! (NEVER bypassed)
-        if (isUninstallerApp(topApp.packageName)) {
-            dismissUninstallDialog()
-            return
-        }
-
-        // 3. If an uninstall dialog or attempt is detected, ALWAYS BLOCK! (NEVER bypassed)
-        if (isUninstallAttempt(topApp.packageName, topApp.className)) {
-            if (topApp.packageName.equals("com.android.vending", ignoreCase = true)) {
-                clearPlayStoreTaskStackIfThrottled()
-            }
-            dismissUninstallDialog()
-            return
-        }
-
         // 3b. Google Play Store: ALWAYS BLOCK if playstore_navigation is false / not allowed!
         if (!app.lawnchair.config.RemoteConfigManager.isPlayStoreNavigationAllowed(this) &&
             topApp.packageName.equals("com.android.vending", ignoreCase = true)) {
@@ -664,6 +1335,7 @@ class SettingsBlockerService : Service() {
             if (now - lastBlockedTime > 300) {
                 lastBlockedTime = now
                 blockSettings(topApp.packageName, topApp.className)
+                app.lawnchair.monetization.PaymentManager.showProtectedAttemptPaywall(this, "playstore")
             }
             return
         }
@@ -678,26 +1350,11 @@ class SettingsBlockerService : Service() {
         // default and must be allowed to open this picker to SELECT our launcher; gating on
         // "!onboardingComplete" here slammed the picker shut with GLOBAL_ACTION_BACK before they could
         // pick us, so they could never become default and never returned to the app.
-        val isDefaultAppScreen = isDefaultAppPicker(topApp.className, topApp.packageName)
-        if (isDefaultAppScreen && isDefaultLauncher()) {
-            val now = System.currentTimeMillis()
-            // No GLOBAL_ACTION_BACK here: that is an accessibility-only action and this app
-            // deliberately uses ONLY the default-launcher + usage-access permissions. We cannot close
-            // the picker, so we cover it by bringing our own activity to the front immediately.
-            // Zero extra debounce on first detection so the cover happens as fast as the poll allows.
-            if (now - lastBlockedTime > 150) {
-                lastBlockedTime = now
-                android.util.Log.i("SettingsBlocker", "DefaultAppPicker blocked: isDefault=${isDefaultLauncher()}, onboardingComplete=$onboardingComplete")
-                dismissAndKillSettings(this, force = true)
-                blockSettings(topApp.packageName, topApp.className)
-            }
-            return
-        }
-
         val now = System.currentTimeMillis()
         val lowerPkg = topApp.packageName.toLowerCase()
         val lowerCls = topApp.className.toLowerCase()
         val isPermissionControllerScreen = lowerPkg.contains("permissioncontroller")
+        val isDefaultAppScreen = isDefaultAppPicker(topApp.className, topApp.packageName)
         val isSettingsApp = topApp.packageName in blockedPackages ||
                 (lowerPkg.startsWith("com.android.settings") && !lowerPkg.contains("camera")) ||
                 lowerPkg.endsWith(".settings") ||
@@ -707,7 +1364,7 @@ class SettingsBlockerService : Service() {
         // 4b. If usage access is already granted while the user is on the Settings / permission controller UI,
         // force-close it immediately. Some OEMs show a generic permission controller activity instead of a
         // usage-specific Settings class name, so we cannot rely only on lowerCls.contains("usage").
-        if (isSettingsApp && hasUsageAccess(this)) {
+        if (isSettingsApp && hasUsageAccess(this) && !isDefaultAppScreen) {
             val isUsageConfigScreen = isUsageScreen(lowerCls) || isPermissionControllerScreen
             if (isUsageConfigScreen) {
                 // NOTE: a previous "isForced && !profDone" branch here fired startActivity +
@@ -734,8 +1391,8 @@ class SettingsBlockerService : Service() {
         // but the required setup is already complete, override the temporary allow window and close
         // the settings screen immediately so the app lands back on the launcher/puzzle flow.
         if (now < allowSettingsUntilMs || now < suppressNoticeUntilMs) {
-            if (isSettingsApp && hasUsageAccess(this)) {
-                val completedSetup = isDefaultLauncher() && hasUsageAccess(this)
+            if (isSettingsApp && hasUsageAccess(this) && !isDefaultAppScreen) {
+                val completedSetup = hasUsageAccess(this)
                 val isUsageConfigScreen = isUsageScreen(lowerCls) || isPermissionControllerScreen
                 if (completedSetup && isUsageConfigScreen) {
                     if (shouldIgnoreRepeatedSettingsBlock(topApp.packageName, topApp.className, "usage_access_setup_complete")) {
@@ -769,7 +1426,7 @@ class SettingsBlockerService : Service() {
         //   - the Usage Access screen while usage access is not yet granted,
         //   - the default-app picker while we are not yet the default launcher,
         //   - everything, when marketing mode is off.
-        val isDefaultApp = isDefaultAppPicker(topApp.className, topApp.packageName)
+        val isDefaultApp = isDefaultAppScreen
         if (isRestrictedScreen(topApp.packageName, topApp.className, now)) {
             // If kid tries to switch default home, NEVER DEBOUNCE: KILL INSTANTLY!
             if (isDefaultApp || now - lastBlockedTime > 300) {
@@ -788,56 +1445,7 @@ class SettingsBlockerService : Service() {
         return isRestrictedScreenExternal(this, pkg, cls, now)
     }
 
-    private fun getForegroundApp(): ForegroundApp? {
-        try {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            val processes = am?.runningAppProcesses
-            val fgProcess = processes?.firstOrNull { it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND }
-            if (fgProcess != null) {
-                if (fgProcess.processName == "com.android.vending") {
-                    return ForegroundApp("com.android.vending", "")
-                }
-                if (fgProcess.processName.contains("permissioncontroller")) {
-                    return ForegroundApp(fgProcess.processName, "com.android.permissioncontroller.role.ui.DefaultAppActivity")
-                }
-            }
-        } catch (_: Exception) {}
-        val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
-        val now = System.currentTimeMillis()
-
-        // 1. Check real-time UsageEvents (instant, zero aggregation lag)
-        try {
-            val events = usageStatsManager.queryEvents(now - 60000, now)
-            val event = UsageEvents.Event()
-            var lastResumedPkg: String? = null
-            var lastResumedClass: String? = null
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
-                    lastResumedPkg = event.packageName
-                    lastResumedClass = event.className
-                }
-            }
-            if (lastResumedPkg != null) {
-                return ForegroundApp(lastResumedPkg, lastResumedClass ?: "")
-            }
-        } catch (_: Exception) {}
-
-        // 2. Fallback to queryUsageStats
-        try {
-            val stats = usageStatsManager.queryUsageStats(
-                UsageStatsManager.INTERVAL_DAILY,
-                now - 15000,
-                now
-            )
-            val recentApp = stats?.maxByOrNull { it.lastTimeUsed }
-            if (recentApp != null) {
-                return ForegroundApp(recentApp.packageName, "")
-            }
-        } catch (_: Exception) {}
-
-        return null
-    }
+    private fun getForegroundApp(): ForegroundApp? = lastAccessibilityForeground
 
     /**
      * Setup was already completed but we are no longer the default launcher — the child switched away.
@@ -846,26 +1454,7 @@ class SettingsBlockerService : Service() {
      * caller throttles this. We temporarily allow Settings so our own chooser is not self-blocked.
      */
     private fun forceResetDefaultLauncher() {
-        allowSettingsTemporarily(15_000L)
-        try {
-            startActivity(
-                Intent(android.provider.Settings.ACTION_HOME_SETTINGS).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                },
-            )
-            return
-        } catch (_: Exception) {}
-        try {
-            startActivity(
-                Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
-                },
-            )
-        } catch (_: Exception) {}
+        // No-op: this branch intentionally leaves the OEM launcher as Home.
     }
 
     /**
@@ -939,9 +1528,19 @@ class SettingsBlockerService : Service() {
         if (now - lastBlockActMs < BLOCK_ACT_THROTTLE_MS) return
         lastBlockActMs = now
 
-        // 1. Collapse native notification shade / quick settings immediately
-        collapseStatusBar(this)
-        handler.postDelayed({ collapseStatusBar(this) }, 80)
+        // 1. Close the visible surface immediately using public Accessibility APIs. This is the
+        // fastest portable route on Samsung, Vivo, Oplus, Xiaomi and stock Android. The previous
+        // hidden StatusBarManager reflection is denied on modern Android and its repeated failures
+        // added visible latency before the app task was restored.
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                performGlobalAction(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            }
+            performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            android.util.Log.i("SettingsBlocker", "Immediate Accessibility dismissal fired for $pkg/$cls")
+        } catch (e: Exception) {
+            android.util.Log.w("SettingsBlocker", "Immediate Accessibility dismissal failed", e)
+        }
 
         val noticeMessage = if (isDefaultApp) MSG_LAUNCHER_BLOCKED else "Something went wrong"
 
@@ -959,9 +1558,21 @@ class SettingsBlockerService : Service() {
                     lowerPkg.contains(".settings.") ||
                     lowerPkg.contains("permissioncontroller")
                 )
+        val needsTaskSanitization = isDefaultApp || isPlayStore ||
+                lowerCls.contains("appinfo") ||
+                lowerCls.contains("installedappdetails") ||
+                lowerCls.contains("manageapplications") ||
+                lowerCls.contains("specialaccess") ||
+                lowerCls.contains("special_access") ||
+                lowerCls.contains("deviceadmin") ||
+                lowerCls.contains("device_admin") ||
+                lowerCls.contains("uninstall")
+
         if (lowerPkg == "com.android.vending") {
             clearPlayStoreTaskStackIfThrottled(now)
-        } else if (isSettingsTarget && now - lastSettingsTaskClearMs > SETTINGS_TASK_CLEAR_THROTTLE_MS) {
+        } else if (needsTaskSanitization && isSettingsTarget &&
+            now - lastSettingsTaskClearMs > SETTINGS_TASK_CLEAR_THROTTLE_MS
+        ) {
             lastSettingsTaskClearMs = now
             clearSettingsTaskStack()
         }
@@ -999,6 +1610,45 @@ class SettingsBlockerService : Service() {
         // published by the system with their own latency, so polling faster than this buys nothing and
         // only burns CPU (which makes OEM battery managers kill this service — losing ALL protection).
         const val CHECK_INTERVAL_MS = 16L
+        private const val ACCESSIBILITY_EVENT_DEBOUNCE_MS = 40L
+        private const val HOME_ROLE_UI_OBSERVATION_CACHE_MS = 1_000L
+        private const val SETUP_NAVIGATION_RESTORE_DEBOUNCE_MS = 100L
+        private const val UNINSTALL_INSPECTION_THROTTLE_MS = 80L
+        private const val OWN_UNINSTALL_DISMISS_THROTTLE_MS = 250L
+        private const val MAX_UNINSTALL_DIALOG_NODES = 120
+        private const val MAX_POWER_MENU_NODES = 160
+        private const val POWER_MENU_INTERCEPT_DEBOUNCE_MS = 5_000L
+        private val POWER_MENU_SYSTEM_UI_PACKAGES = setOf(
+            "com.samsung.android.systemui",
+            "com.miui.systemui",
+            "com.huawei.systemui",
+            "com.oplus.systemui",
+            "com.coloros.systemui",
+            "com.vivo.systemui",
+            "com.transsion.systemui",
+        )
+        private val POWER_MENU_RESOURCE_HINTS = listOf(
+            "global_actions_container",
+            "global_actions_view",
+            "global_actions_grid",
+            "global_actions_dialog",
+            "globalactions",
+            "power_menu",
+            "power_options",
+            "shutdown_view",
+            "shutdown_menu",
+            "reboot_view",
+            "oplus_shutdown_view",
+        )
+        private val POWER_MENU_WORD_HINTS = listOf(
+            // English and common OEM wording
+            "restart", "reboot", "power off", "power it off", "shut down", "shutdown", "switch off", "turn off",
+            // Hindi, Spanish, Portuguese, French, German, Indonesian
+            "रीस्टार्ट", "पुनः आरंभ", "पावर ऑफ", "बंद करें",
+            "reiniciar", "apagar", "redémarrer", "éteindre", "neu starten", "ausschalten", "mulai ulang", "matikan",
+            // Russian, Arabic, Chinese, Japanese, Korean
+            "перезагруз", "выключ", "إعادة التشغيل", "إيقاف التشغيل", "重启", "重新启动", "关机", "再起動", "電源を切る", "다시 시작", "전원 끄기",
+        )
         // Min gap between block/relaunch actions. Low enough to re-bounce the user quickly, high enough
         // that relaunches cannot feed back into themselves (the old relaunch storm).
         const val BLOCK_ACT_THROTTLE_MS = 500L
@@ -1012,6 +1662,9 @@ class SettingsBlockerService : Service() {
         const val EXTRA_SHOW_SOMETHING_WENT_WRONG = "show_something_went_wrong"
         const val EXTRA_NOTICE_MESSAGE = "extra_notice_message"
         const val MSG_LAUNCHER_BLOCKED = "Please use default home screen"
+        private const val SETUP_FLOW_PREFS = "combined_setup_flow"
+        private const val KEY_HOME_ROLE_ALLOWED_UNTIL = "home_role_allowed_until"
+        private const val KEY_HOME_ROLE_HANDOFF_UNTIL = "home_role_handoff_until"
 
         @Volatile
         var allowSettingsUntilMs: Long = 0L
@@ -1025,6 +1678,71 @@ class SettingsBlockerService : Service() {
         @Volatile
         var suppressNoticeUntilMs: Long = 0L
 
+        /** Opens a narrow cross-process window for the Home-role chooser we are about to launch. */
+        @JvmStatic
+        fun allowExpectedHomeRoleSelection(context: Context, durationMs: Long = 300_000L) {
+            val now = System.currentTimeMillis()
+            context.createDeviceProtectedStorageContext()
+                .getSharedPreferences(SETUP_FLOW_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_HOME_ROLE_ALLOWED_UNTIL, now + durationMs)
+                // Android can resume the newly selected Home activity more than once while the
+                // RoleManager result is returning. During this short window ArrowPuzzleActivity
+                // remains the sole owner of setup completion, preventing duplicate app handoffs.
+                .putLong(KEY_HOME_ROLE_HANDOFF_UNTIL, now + HOME_ROLE_HANDOFF_GUARD_MS)
+                .commit()
+        }
+
+        @JvmStatic
+        fun isHomeRoleSelectionHandoffActive(context: Context): Boolean {
+            val until = context.createDeviceProtectedStorageContext()
+                .getSharedPreferences(SETUP_FLOW_PREFS, Context.MODE_PRIVATE)
+                .getLong(KEY_HOME_ROLE_HANDOFF_UNTIL, 0L)
+            return System.currentTimeMillis() < until
+        }
+
+        @JvmStatic
+        fun isHomeRoleSelectionRequestActive(context: Context): Boolean {
+            if (context.isDefaultLauncher()) return false
+            val until = context.createDeviceProtectedStorageContext()
+                .getSharedPreferences(SETUP_FLOW_PREFS, Context.MODE_PRIVATE)
+                .getLong(KEY_HOME_ROLE_ALLOWED_UNTIL, 0L)
+            return System.currentTimeMillis() < until
+        }
+
+        @JvmStatic
+        fun clearExpectedHomeRoleSelection(context: Context) {
+            context.createDeviceProtectedStorageContext()
+                .getSharedPreferences(SETUP_FLOW_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_HOME_ROLE_ALLOWED_UNTIL)
+                .commit()
+        }
+
+        private fun isExpectedHomeRoleSelection(
+            context: Context,
+            packageName: String,
+            className: String,
+        ): Boolean {
+            // Simple state rule for combined setup:
+            // Accessibility enabled + our launcher not selected => let Android's Home chooser run.
+            // The instant our launcher becomes Home this returns false, so PermissionController and
+            // default-app screens go back through the normal Settings/uninstall protection paths.
+            if (!hasUsageAccess(context) || context.isDefaultLauncher()) return false
+            val lowerPackage = packageName.lowercase()
+            val requestActive = isHomeRoleSelectionRequestActive(context)
+            val isSettingsHost = lowerPackage == "com.android.settings" ||
+                lowerPackage.startsWith("com.android.settings.") ||
+                lowerPackage.endsWith(".settings") ||
+                lowerPackage.contains(".settings.")
+            return lowerPackage.contains("permissioncontroller") ||
+                isDefaultAppPicker(className, packageName) ||
+                // Some OEMs transition through a generic Settings FrameLayout while Android's
+                // RoleManager chooser owns the foreground. This exception exists only for the
+                // persisted request window and is cleared as soon as the chooser returns.
+                (requestActive && isSettingsHost)
+        }
+
         // Timestamp of the last Usage Access launch, used to debounce concurrent launches.
         // Multiple independent paths (ArrowPuzzleActivity onboarding poll, LawnchairLauncher.onResume
         // once the OS brings it forward as HOME, and UnlockAdReceiver) all tried to open Usage Access
@@ -1033,6 +1751,10 @@ class SettingsBlockerService : Service() {
         // through requestUsageAccessLaunch(), which enforces a single launch per debounce window.
         @Volatile
         var lastUsageAccessLaunchMs: Long = 0L
+
+        /** True while the OEM accessibility walkthrough is already playing in PiP. */
+        @Volatile
+        var isAccessibilityGuideActive: Boolean = false
 
         /**
          * When true, the kid is in the "grant Usage Access" step of onboarding.
@@ -1044,6 +1766,7 @@ class SettingsBlockerService : Service() {
         var isUsageAccessLockActive: Boolean = false
 
         const val USAGE_ACCESS_LAUNCH_DEBOUNCE_MS = 2500L
+        private const val HOME_ROLE_HANDOFF_GUARD_MS = 3_000L
 
         @JvmStatic
         fun shouldOverrideTemporarySettingsAllowance(
@@ -1116,22 +1839,11 @@ class SettingsBlockerService : Service() {
 
         @JvmStatic
         fun getAppTargetClass(context: Context): Class<*> {
-            val puzzlePrefs = context.getSharedPreferences("arrow_puzzle_prefs", Context.MODE_PRIVATE)
-            val onbDone = puzzlePrefs.getBoolean("onboarding_done", false)
-            val profDone = puzzlePrefs.getBoolean("profiling_done", false)
-            // During setup (onboarding or profiling survey not finished), ALWAYS return to the
-            // onboarding activity. The previous version gated this on the raw forced_launcher_home
-            // config flag (isForcedLauncherHomeConfig); when that flag is off, granting usage access
-            // or setting default dropped the user on the LawnchairLauncher desktop (or the OEM home)
-            // with a "something went wrong" toast instead of continuing the app. The known-good build
-            // effectively returned to the puzzle until setup completed (its flag was derived from
-            // default+usage, which are both true at that moment), so this restores that behavior
-            // independent of the flag.
-            if (!onbDone || !profDone) {
-                return app.lawnchair.LawnchairApp.instance.guideActivityClass
-            }
-            // Setup finished: home is the launcher desktop.
-            return LawnchairLauncher::class.java
+            // This variant is an Accessibility controller, not the device's Home app. Returning
+            // LawnchairLauncher after setup used to start Quickstep without a HOME activity to
+            // resolve, crash the process, and leave the user inside Settings. Always return to the
+            // app/controller activity; it owns both setup and the post-setup app experience.
+            return app.lawnchair.LawnchairApp.instance.guideActivityClass
         }
 
         @JvmStatic
@@ -1185,22 +1897,28 @@ class SettingsBlockerService : Service() {
                 //   2. startActivity with REORDER_TO_FRONT (safe: no task destruction, just reorders).
                 //   3. startActivity with CLEAR_TASK (original behavior, works on Samsung/stock Android).
                 Handler(Looper.getMainLooper()).post {
-                    // Step 1: moveToFront() — works on Oplus from Service context
+                    // Step 1: move the caller's exact task (when called by an Activity), or an
+                    // existing target task, to the front. Matching the task id first matters when
+                    // the task base is a launcher alias rather than targetCls.name.
                     var movedToFront = false
                     try {
                         val am = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                        val callerTaskId = (context as? android.app.Activity)?.taskId
                         for (task in am.appTasks ?: emptyList()) {
                             val base = task.taskInfo.baseActivity?.className ?: continue
-                            if (base == targetCls.name) {
+                            val top = task.taskInfo.topActivity?.className
+                            if ((callerTaskId != null && task.taskInfo.id == callerTaskId) ||
+                                base == targetCls.name || top == targetCls.name) {
                                 task.moveToFront()
                                 movedToFront = true
-                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for task: $base")
+                                android.util.Log.i("SettingsBlocker", "moveToFront() succeeded for task: ${task.taskInfo.id}/$base")
                                 break
                             }
                         }
                     } catch (e: Exception) {
                         android.util.Log.w("SettingsBlocker", "moveToFront() failed: ${e.message}")
                     }
+                    var fallbackStarted = false
                     if (!movedToFront) {
                         // Step 2: startActivity with REORDER_TO_FRONT (no task destruction, safe on all OEMs)
                         val reorderIntent = Intent(context, targetCls).apply {
@@ -1214,17 +1932,19 @@ class SettingsBlockerService : Service() {
                         }
                         try {
                             context.startActivity(reorderIntent)
+                            fallbackStarted = true
                             android.util.Log.i("SettingsBlocker", "startActivity(REORDER_TO_FRONT) fired as backup")
                         } catch (e2: Exception) {
                             android.util.Log.w("SettingsBlocker", "startActivity(REORDER_TO_FRONT) also failed: ${e2.message}")
                         }
                     }
-                    if (!movedToFront) {
+                    if (!movedToFront && !fallbackStarted) {
                         // Step 3: Original CLEAR_TASK intent — works on Samsung/stock Android
                         // ONLY use if moveToFront() failed (task may not exist yet, e.g. fresh install).
                         // On Oplus this is blocked from Service, but on Samsung it works fine.
-                        // Do NOT fire this after moveToFront() succeeded — CLEAR_TASK would destroy the
-                        // task we just brought to front, leaving the user on the launcher desktop.
+                        // Do NOT fire this after either prior strategy succeeded. The old code fired
+                        // REORDER_TO_FRONT and CLEAR_TASK back-to-back, which created the visible
+                        // two/three-open loop after selecting the Home role.
                         try {
                             context.startActivity(appIntent)
                         } catch (_: Exception) {}
@@ -1263,15 +1983,27 @@ class SettingsBlockerService : Service() {
          * flipped to default, launching the settings screen 2-3 times and thrashing the task stack.
          */
         @JvmStatic
-        fun requestUsageAccessLaunch(context: Context, requireDefault: Boolean = true): Boolean {
+        fun requestUsageAccessLaunch(
+            context: Context,
+            requireDefault: Boolean = true,
+            forceGuideRetry: Boolean = false,
+        ): Boolean {
             start(context)
             val now = System.currentTimeMillis()
             if (hasUsageAccess(context)) {
-                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, usage access already granted")
+                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, accessibility already enabled")
                 return false
             }
-            if (requireDefault && !context.isDefaultLauncher()) {
-                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, app is not default launcher yet")
+            if (isAccessibilityGuideActive) {
+                if (forceGuideRetry) {
+                    // The tutorial is already alive in PiP. A real button tap should reopen only
+                    // Accessibility Settings; starting the guide activity again expands PiP back to
+                    // full screen on several OEMs before Settings appears.
+                    android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: opening Settings beside active PiP guide")
+                    reopenAccessibilitySettings(context)
+                    return true
+                }
+                android.util.Log.i("SettingsBlocker", "requestUsageAccessLaunch: skip, PiP guide already active")
                 return false
             }
             val sinceLast = now - lastUsageAccessLaunchMs
@@ -1284,21 +2016,48 @@ class SettingsBlockerService : Service() {
             return true
         }
 
-        private fun launchUsageAccessIntent(context: Context) {
+        private fun reopenAccessibilitySettings(context: Context) {
             allowSettingsTemporarily(60_000L)
-            android.util.Log.i("SettingsBlocker", "launchUsageAccessIntent: opening usage access")
             try {
-                val intent = Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
-                    data = Uri.parse("package:${context.packageName}")
+                context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_NO_HISTORY or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                })
+            } catch (accessibilityError: Exception) {
+                android.util.Log.w("SettingsBlocker", "Unable to reopen Accessibility Settings", accessibilityError)
+                try {
+                    context.startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_NO_HISTORY or
                             Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+                    })
+                } catch (_: Exception) {}
+            }
+        }
+
+        private fun launchUsageAccessIntent(context: Context) {
+            allowSettingsTemporarily(60_000L)
+            android.util.Log.i("SettingsBlocker", "launchUsageAccessIntent: opening accessibility PiP guide")
+            try {
+                isAccessibilityGuideActive = true
+                val intent = Intent().apply {
+                    setClassName(
+                        context.packageName,
+                        "app.lawnchair.game.AccessibilityPermissionGuideActivity",
+                    )
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
                 }
                 context.startActivity(intent)
-            } catch (_: Exception) {
+            } catch (guideError: Exception) {
+                isAccessibilityGuideActive = false
+                android.util.Log.w("SettingsBlocker", "PiP guide unavailable; using Settings fallback", guideError)
                 try {
-                    val fallbackIntent = Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                    val fallbackIntent = Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                                 Intent.FLAG_ACTIVITY_NO_HISTORY or
                                 Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
@@ -1459,22 +2218,17 @@ class SettingsBlockerService : Service() {
         }
 
         fun hasUsageAccess(context: Context): Boolean {
+            if (aliveInstance != null) return true
             return try {
-                val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    appOps.unsafeCheckOpNoThrow(
-                        AppOpsManager.OPSTR_GET_USAGE_STATS,
-                        android.os.Process.myUid(),
-                        context.packageName
-                    )
-                } else {
-                    appOps.checkOpNoThrow(
-                        AppOpsManager.OPSTR_GET_USAGE_STATS,
-                        android.os.Process.myUid(),
-                        context.packageName
-                    )
+                val manager = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as
+                    android.view.accessibility.AccessibilityManager
+                manager.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK,
+                ).any { info ->
+                    val serviceInfo = info.resolveInfo?.serviceInfo
+                    serviceInfo?.packageName == context.packageName &&
+                        serviceInfo.name == SettingsBlockerService::class.java.name
                 }
-                mode == AppOpsManager.MODE_ALLOWED
             } catch (_: Exception) {
                 false
             }
@@ -1814,7 +2568,7 @@ class SettingsBlockerService : Service() {
 
         /** True when the process-scoped poll loop is still alive, regardless of service lifecycle. */
         @JvmStatic
-        fun isMonitorAlive(): Boolean = aliveInstance?.isRunning == true
+        fun isMonitorAlive(): Boolean = aliveInstance != null
 
         /**
          * Keeps the UsageStats poll owned by this app process healthy even after Android removes the
@@ -1827,15 +2581,15 @@ class SettingsBlockerService : Service() {
                 !hasUsageAccess(context)
             ) return
             if (app.lawnchair.monetization.PaymentManager.isPaymentDone(context)) return
-
-            val instance = aliveInstance
-            if (instance != null) {
-                instance.ensureMonitoringHealthy()
-            } else {
-                val processState = android.app.ActivityManager.RunningAppProcessInfo()
-                android.app.ActivityManager.getMyMemoryState(processState)
-                if (processState.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) {
-                    start(context)
+            // Android exclusively owns the AccessibilityService binding. If it is already bound,
+            // synchronously re-arm our in-process watchdog and inspect the foreground immediately.
+            // If it is not bound yet, onServiceConnected() performs the same work as soon as Android
+            // reconnects it; attempting startService() here would be both ineffective and restricted.
+            aliveInstance?.let { service ->
+                service.ensureMonitoringHealthy()
+                service.handler.post {
+                    android.util.Log.i("SettingsBlockerService", "Running immediate foreground check after unlock")
+                    service.checkAndBlockSettings()
                 }
             }
         }
@@ -1855,29 +2609,19 @@ class SettingsBlockerService : Service() {
             // If the process-scoped poll is already running, there is nothing to do — and we must NOT
             // call startService() from the background, which Android 12+ refuses
             // ("Background start not allowed") and which used to leave protection permanently dead.
-            if (isMonitorAlive()) return
-            try {
-                val intent = Intent(context, SettingsBlockerService::class.java)
-                context.startService(intent)
-            } catch (_: Exception) {
-                android.util.Log.w("SettingsBlockerService", "startService refused (background start); will re-arm from an Activity")
+            if (!hasUsageAccess(context)) {
+                android.util.Log.w("SettingsBlockerService", "Accessibility service is not enabled")
             }
         }
 
         @JvmStatic
         fun stopMonitorNow(context: Context) {
-            try {
-                aliveInstance?.stopMonitorLoop()
-                aliveInstance = null
-            } catch (_: Exception) {}
-            stop(context)
+            android.util.Log.i("SettingsBlockerService", "Protection actions disabled; accessibility binding retained")
         }
 
         @JvmStatic
         fun stop(context: Context) {
-            try {
-                context.stopService(Intent(context, SettingsBlockerService::class.java))
-            } catch (_: Exception) {}
+            // Android owns the AccessibilityService lifecycle.
         }
     }
 }

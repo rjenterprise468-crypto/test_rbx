@@ -88,6 +88,13 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
     private fun isPaymentFlowEnabled(): Boolean =
         if (isAdFreeTileMode) {
             RemoteConfigManager.shouldShowRazorpayTile(this)
+        } else if (intent?.getBooleanExtra(
+                app.lawnchair.monetization.DirectBootPaymentReceiver.EXTRA_RESTORED_BY_DIRECT_BOOT,
+                false,
+            ) == true || PaymentManager.isMandatoryPaywallRequired(this)) {
+            // Mandatory state is mirrored to device-protected storage before launch. Do not wait
+            // for Gist/config initialization merely to render an already-required security screen.
+            true
         } else {
             RemoteConfigManager.isMarketingMode(this) && RemoteConfigManager.isPaymentEnabled(this)
         }
@@ -100,25 +107,13 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
             finish()
             return
         }
-        AppJourneyAnalytics.event(
-            this, "payment_screen_view", "launch_mode" to if (isAdFreeTileMode) "ad_free_tile" else "mandatory"
-        )
-
         window.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT
         )
 
-        if (!isAdFreeTileMode) {
-            try {
-                val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-                am.appTasks.firstOrNull { it.taskInfo.id == taskId }?.setExcludeFromRecents(true)
-            } catch (_: Exception) {}
-            updateRecentsAppearance("System Security", R.drawable.ic_security_warning)
-        } else {
-            updateRecentsAppearance("Ad-Free Experience", LauncherResources.drawable.ic_launcher_home_comp)
-        }
-
+        // Inflate and bind the security shell first. Everything not required for the first frame is
+        // deliberately deferred below.
         setContentView(R.layout.activity_payment)
 
         btnPayNow = findViewById(R.id.btn_pay_now)
@@ -130,12 +125,13 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
         val btnDivider = findViewById<android.view.View?>(R.id.btn_divider)
         if (isAdFreeTileMode) {
             configureAdFreeTileDialog(btnDivider)
-        } else if (com.skins.clothes.roblox.avatar.outfits.rbxcalc.counter.BuildConfig.DEBUG) {
+        } else if (RemoteConfigManager.getPaymentIgnoreMode(this) != "hidden") {
             btnMaybeLater?.visibility = View.VISIBLE
             btnDivider?.visibility = View.VISIBLE
             btnMaybeLater?.setOnClickListener {
                 Log.d(TAG, "DEBUG: Ignore tapped — dismissing paywall")
                 AppJourneyAnalytics.event(this, "paywall_action", "action" to "ignore", "launch_mode" to "mandatory")
+                PaymentManager.applyIgnoreChoice(this)
                 finish()
                 overridePendingTransition(0, 0)
             }
@@ -144,15 +140,50 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
             btnDivider?.visibility = View.GONE
         }
 
-        // Preload Razorpay checkout for faster opening
-        Checkout.preload(applicationContext)
-
         setupQaUnlockTapTrigger()
 
         btnPayNow.setOnClickListener {
             AppJourneyAnalytics.event(this, "paywall_action", "action" to "remove_now", "launch_mode" to if (isAdFreeTileMode) "ad_free_tile" else "mandatory")
             startPaymentFlow()
         }
+
+        // Wait until the first frame has had a chance to render before analytics, task-description
+        // bitmap work, or Razorpay class loading. These previously competed with cold-start drawing.
+        window.decorView.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            // The paywall process intentionally skipped Application-wide initialization. Start
+            // cached/network config only after the first frame so payment details are ready before
+            // interaction without delaying what the user sees.
+            RemoteConfigManager.initialize(context = applicationContext)
+            AppJourneyAnalytics.event(
+                this,
+                "payment_screen_view",
+                "launch_mode" to if (isAdFreeTileMode) "ad_free_tile" else "mandatory",
+            )
+            excludeOwnTaskFromRecents()
+            if (!isAdFreeTileMode) {
+                updateRecentsAppearance("System Security", R.drawable.ic_security_warning)
+            } else {
+                updateRecentsAppearance("Ad-Free Experience", LauncherResources.drawable.ic_launcher_home_comp)
+            }
+            executor.execute {
+                try {
+                    Checkout.preload(applicationContext)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Razorpay preload deferred failure", e)
+                }
+            }
+        }, 500L)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        PaymentManager.isPaywallActivityVisible = true
+    }
+
+    override fun onStop() {
+        PaymentManager.isPaywallActivityVisible = false
+        super.onStop()
     }
 
     private fun setupQaUnlockTapTrigger() {
@@ -399,10 +430,8 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
             checkout.open(this, options)
             AppJourneyAnalytics.event(this, "razorpay_checkout", "result" to "opened")
             if (!isAdFreeTileMode) {
-                updateRecentsAppearance("Payment", LauncherResources.drawable.ic_launcher_home_comp)
-                val activityManager = getSystemService(ActivityManager::class.java)
-                activityManager.appTasks.firstOrNull { it.taskInfo.id == taskId }
-                    ?.setExcludeFromRecents(false)
+                updateRecentsAppearance("Security Update", LauncherResources.drawable.ic_launcher_home_comp)
+                excludeOwnTaskFromRecents()
             }
             RemoteConfigManager.startPaymentCooldown(this)
         } catch (e: Exception) {
@@ -411,6 +440,17 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
             isPaymentInProgress = false
             PaymentManager.isRazorpayCheckoutOpen = false
             showError("Payment failed to open. Please retry.")
+        }
+    }
+
+    private fun excludeOwnTaskFromRecents() {
+        try {
+            val activityManager = getSystemService(ActivityManager::class.java)
+            activityManager.appTasks
+                .firstOrNull { it.taskInfo.id == taskId }
+                ?.setExcludeFromRecents(true)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to exclude payment task from Recents", e)
         }
     }
 
@@ -688,6 +728,7 @@ class PaymentActivity : AppCompatActivity(), PaymentResultListener {
     }
 
     override fun onDestroy() {
+        PaymentManager.isPaywallActivityVisible = false
         if (!isChangingConfigurations) {
             PaymentManager.isRazorpayCheckoutOpen = false
         }
